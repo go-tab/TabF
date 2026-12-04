@@ -211,13 +211,12 @@ git push origin main --tags
 GOPROXY=https://proxy.golang.org go list -m -versions github.com/go-tab/tabf
 ```
 
-打 tag 前请确认 `LICENSE`（GPL-3.0）已补齐、README 许可段与实际一致。发布后下游用 `go get github.com/go-tab/tabf@v0.1.0` 升级。
+发布前确认 `LICENSE`（GPL-3.0）已补齐、README 许可段与实际一致。`v0.1.0` 已发布，下游用 `go get github.com/go-tab/tabf@v0.1.0` 升级。
 
 ## 许可证
 
-GPL-3.0，与 go-tab 一致。`LICENSE` 文件与开源发布登记待补齐。
+GPL-3.0，与 go-tab 一致，全文见仓库根 `LICENSE`。
 
 ## TODO（不在 v0.1 范围）
 
 - **配套验证工具**：本地 HTTP 服务 + 前端编辑器体验 Web 界面，仅用于开发 / 测试阶段查看转换效果；不作为产品形态，不进入核心库，也不改变「纯 Go、CGO_ENABLED=0、静态单二进制」的形态。
-- 补齐 GPL-3.0 `LICENSE` 文件与开源发布登记。
