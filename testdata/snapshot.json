@@ -1,0 +1,84 @@
+{
+  "id": "tabf-demo-workbook",
+  "name": "TabF 转换示例",
+  "appVersion": "1.6.2",
+  "locale": "zhCN",
+  "sheetOrder": ["sheet-main", "sheet-hidden"],
+  "styles": {
+    "title": {
+      "ff": "Calibri",
+      "fs": 16,
+      "bl": 1,
+      "it": 0,
+      "cl": { "rgb": "#1F4E79" },
+      "bg": { "rgb": "#DDEBF7" },
+      "ht": 2,
+      "vt": 2,
+      "tb": 3,
+      "n": { "pattern": "#,##0.00" },
+      "bd": {
+        "b": { "s": 8, "cl": { "rgb": "#FF0000" } },
+        "t": { "s": 1, "cl": { "rgb": "rgb(0, 0, 0)" } }
+      }
+    },
+    "muted": { "it": true, "cl": { "rgb": "#808080" } }
+  },
+  "sheets": {
+    "sheet-main": {
+      "id": "sheet-main",
+      "name": "主表",
+      "hidden": 0,
+      "defaultRowHeight": 20,
+      "defaultColumnWidth": 73,
+      "freeze": { "xSplit": 1, "ySplit": 2, "startRow": 2, "startColumn": 1 },
+      "mergeData": [
+        { "startRow": 0, "endRow": 0, "startColumn": 0, "endColumn": 3 }
+      ],
+      "cellData": {
+        "0": { "0": { "v": "季度汇总", "t": 1, "s": "title" } },
+        "1": {
+          "0": { "v": "区域", "t": 1 },
+          "1": { "v": "数量", "t": 1 },
+          "2": { "v": "启用", "t": 1 },
+          "3": { "v": "合计", "t": 1 }
+        },
+        "2": {
+          "0": { "v": "华东", "t": 1 },
+          "1": { "v": 12, "t": 2 },
+          "2": { "v": true, "t": 3 },
+          "3": { "v": 20, "t": 2, "f": "=SUM(B3:B4)" }
+        },
+        "3": {
+          "0": { "v": "华南", "t": 1, "s": "muted" },
+          "1": { "v": 8, "t": 2 },
+          "2": { "v": false, "t": 3 },
+          "3": { "v": 20, "t": 2 }
+        },
+        "5": {
+          "2": { "v": 12345, "t": 4 },
+          "3": {
+            "v": 3.14159,
+            "t": 2,
+            "s": { "bl": 1, "cl": { "rgb": "rgb(255, 0, 0)" }, "tr": { "a": -45 } }
+          }
+        }
+      },
+      "rowData": {
+        "0": { "h": 32 },
+        "4": { "hd": 1 }
+      },
+      "columnData": {
+        "0": { "w": 160 },
+        "2": { "hd": 1 }
+      }
+    },
+    "sheet-hidden": {
+      "id": "sheet-hidden",
+      "name": "隐藏表",
+      "hidden": 2,
+      "cellData": {
+        "0": { "0": { "v": 1234567890123, "t": 2 } }
+      }
+    }
+  }
+}

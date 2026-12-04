@@ -63,20 +63,20 @@ const (
 type BorderStyle string
 
 const (
-	BorderNone              BorderStyle = "none"
-	BorderThin              BorderStyle = "thin"
-	BorderMedium            BorderStyle = "medium"
-	BorderDashed            BorderStyle = "dashed"
-	BorderDotted            BorderStyle = "dotted"
-	BorderThick             BorderStyle = "thick"
-	BorderDouble            BorderStyle = "double"
-	BorderHair              BorderStyle = "hair"
-	BorderMediumDashed      BorderStyle = "mediumDashed"
-	BorderDashDot           BorderStyle = "dashDot"
-	BorderMediumDashDot     BorderStyle = "mediumDashDot"
-	BorderDashDotDot        BorderStyle = "dashDotDot"
-	BorderMediumDashDotDot  BorderStyle = "mediumDashDotDot"
-	BorderSlantDashDot      BorderStyle = "slantDashDot"
+	BorderNone             BorderStyle = "none"
+	BorderThin             BorderStyle = "thin"
+	BorderMedium           BorderStyle = "medium"
+	BorderDashed           BorderStyle = "dashed"
+	BorderDotted           BorderStyle = "dotted"
+	BorderThick            BorderStyle = "thick"
+	BorderDouble           BorderStyle = "double"
+	BorderHair             BorderStyle = "hair"
+	BorderMediumDashed     BorderStyle = "mediumDashed"
+	BorderDashDot          BorderStyle = "dashDot"
+	BorderMediumDashDot    BorderStyle = "mediumDashDot"
+	BorderDashDotDot       BorderStyle = "dashDotDot"
+	BorderMediumDashDotDot BorderStyle = "mediumDashDotDot"
+	BorderSlantDashDot     BorderStyle = "slantDashDot"
 )
 
 // Border 是一条边框线。Color 为 6 位 RRGGBB，不含 "#"。
@@ -167,16 +167,16 @@ type ColumnMeta struct {
 
 // Sheet 是一张工作表。Sheets 的切片顺序即标签顺序。
 type Sheet struct {
-	ID                  string
-	Name                string
-	Hidden              SheetVisibility
-	DefaultRowHeight    float64
-	DefaultColumnWidth  float64
-	Cells               []*Cell
-	Merges              []Range
-	Rows                map[int]RowMeta
-	Columns             map[int]ColumnMeta
-	Freeze              *Freeze
+	ID                 string
+	Name               string
+	Hidden             SheetVisibility
+	DefaultRowHeight   float64
+	DefaultColumnWidth float64
+	Cells              []*Cell
+	Merges             []Range
+	Rows               map[int]RowMeta
+	Columns            map[int]ColumnMeta
+	Freeze             *Freeze
 }
 
 // Workbook 是一个工作簿。
