@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 生成插件清单
+        run: go generate ./...
+      - name: 生成清单必须已提交
+        run: git diff --exit-code -- cmd/tabf/plugins_gen.go
+      - name: gofmt 检查
+        run: test -z "$(gofmt -l .)"
+      - name: go vet
+        run: go vet ./...
+      - name: 单元测试
+        run: go test ./...
+      - name: 零 CGO 全量构建
+        run: CGO_ENABLED=0 go build ./...
+      - name: 构建 CLI
+        run: CGO_ENABLED=0 go build -o bin/tabf ./cmd/tabf
+      - name: CLI 冒烟
+        run: |
+          ./bin/tabf plugins
+          ./bin/tabf convert -i testdata/snapshot.json -o /tmp/tabf-smoke.xlsx --report /tmp/tabf-smoke-report.json
