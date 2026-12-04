@@ -1,0 +1,53 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TabF plugin manifest (tabf-plugin/v1)",
+  "description": "每个 plugins/<name>/plugin.json 必须满足本结构；生成期还会校验 name 与目录名一致、importPath 与模块路径一致、name@version 不重复。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "version", "contract", "formats", "directions", "capabilities", "importPath"],
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*$"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "contract": {
+      "const": "tabf-plugin/v1"
+    },
+    "formats": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "directions": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["decode", "encode"] }
+    },
+    "capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "L0-values",
+          "L1-layout",
+          "L2-style",
+          "L3-number-format",
+          "L4-rich-content",
+          "L5-structure",
+          "L6-heavy-objects"
+        ]
+      }
+    },
+    "importPath": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

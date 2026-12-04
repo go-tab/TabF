@@ -1,75 +1,173 @@
 # TabF
 
-TabF 是一个纯 Go、零 CGO 的电子表格格式适配库。它把「引擎无关的 Workbook」作为内存契约，
-用互相独立的 codec 连接前端编辑引擎快照与 Excel 文件：
+TabF 是一个纯 Go、零 CGO 的电子表格格式适配库，形态是「一个 Go 库 + 一个 CLI」。
+它把引擎无关的 `tabf.Workbook`（IR v1）作为唯一中间契约：
 
 ```
-Univer / FortuneSheet / … 快照  →  tabf.Workbook  →  XLSX (Excelize)
+任意格式  ──Decoder──▶  tabf.Workbook  ──Encoder──▶  任意格式
+                            │
+                            └── ConvertReport（丢失项报告）
 ```
 
-当前已实现的第一个垂直切片是 **Univer JSON 快照 → XLSX**。办公场景数据量很小，
-这条链路不经过 Parquet、DuckDB 或任何分析型中间格式；核心只依赖 `encoding/json` 与
-`github.com/xuri/excelize/v2`，可静态编译进 `CGO_ENABLED=0` 的单二进制。
+**v0.1 只做 Univer ↔ XLSX 双向转换 + 报告。** Univer 与 XLSX 都是注册进来的插件，
+不是写死在核心里的 codec；后续格式一律以「插件注册 + 插件消费」的方式扩展，
+社区各自提交自己的电子表格处理方案，合并时冲突更少。
 
-Go 模块路径按惯例全小写为 `github.com/go-tab/tabf`，对应 GitHub 仓库 `go-tab/TabF`。
+约束：
 
-## 用法
+- 纯 Go、`CGO_ENABLED=0`、静态单二进制；不使用 Go `plugin` 包、不加载 `.so`、不需要运行期配置。
+- 不经过 Parquet / DuckDB 或任何分析型中间格式；办公场景数据量小，IR 直接驻留内存。
+- 产品不含 HTTP 服务，也不做前端编辑器；只提供库与 CLI。
+- 许可证：GPL-3.0（与 go-tab 一致）。
+
+模块路径为 `github.com/go-tab/tabf`。
+
+## 安装与构建
+
+```bash
+go get github.com/go-tab/tabf
+make build VERSION=0.1.0     # 生成 bin/tabf
+./bin/tabf plugins
+```
+
+要求 `go.mod` 声明的 Go 版本（本地 `GOTOOLCHAIN=auto` 会自动选用对应工具链）。
+
+## Go 库用法
+
+调用方用 blank import 决定哪些插件被编译进二进制；核心 `convert` 包不依赖任何具体格式。
 
 ```go
+package main
+
 import (
+	"context"
+	"encoding/json"
 	"os"
 
-	"github.com/go-tab/tabf/codec/univer"
-	"github.com/go-tab/tabf/codec/xlsx"
+	"github.com/go-tab/tabf"
+	"github.com/go-tab/tabf/convert"
+	_ "github.com/go-tab/tabf/plugins/univer"
+	_ "github.com/go-tab/tabf/plugins/xlsx"
 )
 
-snapshot, _ := os.ReadFile("published.json")
-workbook, err := univer.Decode(snapshot)
-if err != nil {
-	return err
+func main() error {
+	src, err := os.ReadFile("snapshot.json")
+	if err != nil {
+		return err
+	}
+	result, err := convert.Convert(context.Background(), tabf.FormatUniver, tabf.FormatXLSX, src, tabf.Options{})
+	if result == nil {
+		return err
+	}
+	if result.Report != nil {
+		report, _ := json.MarshalIndent(result.Report, "", "  ")
+		_ = os.WriteFile("report.json", report, 0o644)
+	}
+	if err != nil {
+		return err
+	}
+	return os.WriteFile("out.xlsx", result.Data, 0o644)
 }
-data, err := xlsx.Encode(workbook)
-if err != nil {
-	return err
-}
-return os.WriteFile("published.xlsx", data, 0o644)
 ```
 
-也可以 `xlsx.Write(w, workbook)` 流式写出，或 `xlsx.EncodeFile(workbook)` 拿到
-`*excelize.File` 后继续添加内容（调用方负责 `Close`）。
+`tabf.Options`：
 
-## 中性契约
+| 字段 | 作用 |
+| --- | --- |
+| `Strict` | 存在任何丢失项就返回错误，但仍返回 `Data` 与 `Report` 便于诊断 |
+| `Plugin` | 用 `name@version` 同时限定解码与编码插件 |
+| `DecoderPlugin` / `EncoderPlugin` | 跨格式转换时只指定一侧，优先于 `Plugin` |
+| `SchemaVersion` | 要求输入快照声明的 `appVersion`（Univer 插件读取） |
+
+反向转换把格式对调即可：`tabf.FormatXLSX → tabf.FormatUniver`。
+`ConvertReport.Items` 每条含 `code` / `path` / `reason` / `plugin`，插件标记由 `convert` 统一补齐。
+
+## CLI
+
+```bash
+tabf convert -i snapshot.json -o out.xlsx --report report.json
+tabf convert --from xlsx --to univer -i out.xlsx -o roundtrip.json
+tabf convert -i snapshot.json -o - --to xlsx --report - > out.xlsx
+tabf plugins --json
+tabf version
+```
+
+`convert` 选项：
+
+| 选项 | 说明 |
+| --- | --- |
+| `-i` / `-o` | 输入 / 输出文件，`-` 表示标准输入 / 标准输出（默认 `-`） |
+| `--from` / `--to` | 格式；缺省时按文件扩展名推断（`.json` → `univer`，`.xlsx` → `xlsx`） |
+| `--report` | 把 `ConvertReport` 写成 JSON 文件，`-` 表示写到标准错误 |
+| `--strict` | 有语义丢失时以非零状态退出，结果与报告仍会写出 |
+| `--plugin` / `--decoder-plugin` / `--encoder-plugin` | 指定 `name@version` 插件 |
+| `--schema-version` | 要求输入快照的 `appVersion` |
+
+`tabf plugins` 列出的是**本二进制实际编译进来**的插件（`plugin/v1.List()`），
+默认输出表格，加 `--json` 输出机器可读清单。
+
+## 插件契约与发现
+
+- `plugin/v1` 定义 `ContractVersion = "tabf-plugin/v1"`、`Descriptor`、`Decoder` / `Encoder`
+  接口，以及 `Register` / `Resolve` / `List` 进程内注册表。
+- 每个插件在 `plugins/<name>/plugin.json` 声明 `name`、`version`、`contract`、`formats`、
+  `directions`、`capabilities`、`importPath`；结构约束见
+  [`plugin/v1/plugin.schema.json`](plugin/v1/plugin.schema.json)，Go 侧由
+  `pluginv1.ParseManifest` / `Descriptor.Validate` 作为权威校验。
+- 能力分层为 `L0-values` / `L1-layout` / `L2-style` / `L3-number-format` /
+  `L4-rich-content` / `L5-structure` / `L6-heavy-objects`；插件只声明自己支持的部分。
+- **生成期发现**：`go generate ./...` 调用 `internal/genplugins` 扫描所有 manifest，
+  校验目录名、导入路径、`name@version` 唯一性，并生成
+  `cmd/tabf/plugins_gen.go` 的 blank import 清单。生成文件随仓库提交，
+  因此 `go build ./...` 不需要先跑生成器。
+- `plugins.Manifests()` 通过 `go:embed` 提供只读 manifest 目录，测试会校验它与运行期注册表完全一致。
+
+注册与解析是显式拒绝歧义的：重复 `name@version` 直接报错；同一 format / direction
+存在多个插件时 `Resolve` 报错并要求 `Options.Plugin` 指定（`DecoderPlugin` /
+`EncoderPlugin` 可只锁定一侧）。跨格式转换可直接用后两者只锁定需要的那一侧。
+
+### 新增一个格式插件
+
+1. 新建 `plugins/<name>/` 与 `plugin.json`（字段参考 `plugins/xlsx/plugin.json`）。
+2. 实现 `Descriptor()`、`Decode` / `Encode`，在 `init()` 中 `pluginv1.Register(...)`。
+3. 补齐该插件目录内的测试与必要的丢失项报告码。
+4. 运行 `go generate ./...` 更新 `cmd/tabf/plugins_gen.go`，再跑 `make check`。
+
+核心库、`convert` 包与其他插件都不需要改动；新增格式的改动集中在一个目录和一行生成出来的导入，
+因此多个贡献者并行提交时几乎不会冲突。
+
+## IR v1 与已知丢失
 
 `tabf.Workbook` / `Sheet` / `Cell` 定义在根目录 `workbook.go`：
 
 - 坐标 0 基，`Range` 结束坐标为**闭区间**；
-- 行高、列宽用 CSS 像素，由 XLSX 编码器换算成磅与字符宽度；
-- 颜色用不含 `#` 的 `RRGGBB`；
-- `Cell.Formula` 保存不带前导 `=` 的表达式；
-- `Workbook.Validate()` 在写出前校验坐标、区域、可见性等 Excel 硬限制。
+- 行高、列宽用 CSS 像素，由 XLSX 插件换算成磅与字符宽度；
+- 颜色用不含 `#` 的 `RRGGBB`；`Cell.Formula` 保存不带前导 `=` 的表达式；
+- `Cell` 支持 `FormulaValue`、`Display`、`Error`、`RichText`、`Extensions`，
+  `Workbook.Validate()` 在写出前校验坐标、区域、可见性等 Excel 硬限制。
 
-## 当前覆盖范围
+v0.1 覆盖工作表顺序 / 名称 / 隐藏状态、稀疏单元格、字符串 / 数字 / 布尔 / 错误码、
+公式、合并区域、行高列宽、行列隐藏、冻结窗格，以及常用样式（字体、字号、粗斜体、
+下划线、删除线、字色、底色、对齐、自动换行、旋转、数字格式、四边边框）。
 
-Univer 1.6.x `IWorkbookData` 快照的：工作表顺序 / 名称 / 隐藏状态、稀疏单元格、
-字符串 / 数字 / 布尔 / 强制文本、公式表达式、合并区域、行高列宽、行列隐藏、
-冻结窗格，以及常用样式（字体、字号、粗斜体、下划线、删除线、字色、底色、
-水平垂直对齐、自动换行、文本旋转、数字格式、四边边框）。
-
-已知不覆盖（会静默忽略，不写入 XLSX）：
-
-- 富文本 `p`、图片、图表、条件格式、数据验证、批注、`resources` 插件私有资源；
-- 共享公式 `si`、数组公式 `ft` / `ref`、公式缓存值；公式单元格由 Excel 打开时重算；
-- 工作表 `defaultStyle`、默认行高列宽、标签颜色、筛选与打印设置；
-- 跨表公式中的工作表名不会因为 XLSX 名称清洗而重写。
-
-XLSX 侧不合法的工作表名（非法字符、超长、重名）会被清洗成合法唯一名称。
+不进入 IR v1 的内容会在 `ConvertReport` 中明确记录，而不是静默丢失：富文本分段样式、
+图片 / 图表 / 条件格式 / 批注、Univer `resources` 私有资源、共享公式与数组公式、
+公式缓存值、跨表公式中的外部引用、XLSX 主题色与未映射的边框 / 数字格式等。
+XLSX 侧不合法的工作表名（非法字符、超长、重名）会被清洗成唯一合法名称并相应重写跨表引用。
 
 ## 开发
 
 ```bash
-go mod tidy
-go test ./...
-go vet ./...
+make generate   # 扫描 manifest，重新生成插件导入清单
+make check      # 生成清单一致性 + gofmt + vet + test + 零 CGO 构建
+make test
+make build VERSION=0.1.0
 ```
 
-要求 Go 1.27.4（本地 `GOTOOLCHAIN=auto` 会自动选用缓存的 1.27.4 工具链）。
+`.github/workflows/ci.yml` 在 push / PR 上执行同一套检查，并做一次 CLI 冒烟转换。
+
+## TODO（不在 v0.1 范围）
+
+- **配套验证工具**：本地 HTTP 服务 + 前端编辑器体验 Web 界面，仅用于开发 / 测试阶段查看
+  转换效果；不作为产品形态，不进入核心库，也不改变「Go 库 + CLI」的交付边界。
+- 补齐 GPL-3.0 `LICENSE` 文件与开源发布登记。

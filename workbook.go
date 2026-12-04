@@ -1,11 +1,12 @@
-// Package tabf 定义引擎无关的电子表格内存契约。
+// Package tabf 定义引擎无关的电子表格内存契约（IR v1）。
 //
 // 坐标统一使用 0 基整数，Range 的结束坐标是闭区间；尺寸用 CSS 像素，颜色用
 // 不含 "#" 的 6 位 RRGGBB 十六进制字符串，公式保存不带前导 "=" 的表达式。
-// 本包不依赖任何文件格式实现，具体格式的读写放在 codec/ 下。
+// 本包不依赖任何文件格式实现，具体格式由 plugins/ 下的插件实现。
 package tabf
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -27,7 +28,12 @@ const (
 	CellString  CellKind = "string"
 	CellNumber  CellKind = "number"
 	CellBoolean CellKind = "boolean"
+	CellError   CellKind = "error"
 )
+
+var knownCellKinds = map[CellKind]struct{}{
+	CellEmpty: {}, CellString: {}, CellNumber: {}, CellBoolean: {}, CellError: {},
+}
 
 // SheetVisibility 对应 OOXML 的 visible / hidden / veryHidden。
 type SheetVisibility int
@@ -59,7 +65,7 @@ const (
 	VAlignDistributed VerticalAlign = "distributed"
 )
 
-// BorderStyle 是 OOXML 边框线型名，Excelize 的边框索引由 xlsx 编码器映射。
+// BorderStyle 是 OOXML 边框线型名，Excelize 的边框索引由 xlsx 插件映射。
 type BorderStyle string
 
 const (
@@ -124,15 +130,26 @@ func (s *Style) IsEmpty() bool {
 		s.Borders.Top == nil && s.Borders.Bottom == nil
 }
 
-// Cell 是稀疏单元格。Value 允许 nil、string、int64、float64、bool；
-// Formula 保存不带前导 "=" 的表达式，有公式时写出端优先写公式。
+// RichTextRun 是富文本的一段。v0.1 只保留文本，段内样式丢失时由插件报告。
+type RichTextRun struct {
+	Text  string
+	Style *Style
+}
+
+// Cell 是稀疏单元格。Value / FormulaValue 允许 nil、string、int64、float64、bool；
+// Formula 保存不带前导 "=" 的表达式，有公式时写出端优先写公式；
+// Display 保存格式化后的显示文本，Error 保存 Excel 错误码文本。
 type Cell struct {
-	Row     int
-	Column  int
-	Kind    CellKind
-	Value   any
-	Formula string
-	Style   *Style
+	Row          int
+	Column       int
+	Kind         CellKind
+	Value        any
+	Formula      string
+	FormulaValue any
+	Display      string
+	Error        string
+	RichText     []RichTextRun
+	Style        *Style
 }
 
 // Range 是 0 基、闭区间的矩形区域。
@@ -166,6 +183,7 @@ type ColumnMeta struct {
 }
 
 // Sheet 是一张工作表。Sheets 的切片顺序即标签顺序。
+// Extensions 保存引擎私有数据，插件自行约定键名，核心不解释。
 type Sheet struct {
 	ID                 string
 	Name               string
@@ -177,13 +195,15 @@ type Sheet struct {
 	Rows               map[int]RowMeta
 	Columns            map[int]ColumnMeta
 	Freeze             *Freeze
+	Extensions         map[string]json.RawMessage
 }
 
-// Workbook 是一个工作簿。
+// Workbook 是一个工作簿。Extensions 保存工作簿级引擎私有数据。
 type Workbook struct {
-	ID     string
-	Name   string
-	Sheets []*Sheet
+	ID         string
+	Name       string
+	Sheets     []*Sheet
+	Extensions map[string]json.RawMessage
 }
 
 // Validate 校验中性工作簿能否安全写成 Excel；所有编码器在写出前都应调用。
@@ -230,16 +250,25 @@ func validateSheet(sheet *Sheet) error {
 		if cell.Row < 0 || cell.Row >= MaxRows || cell.Column < 0 || cell.Column >= MaxColumns {
 			return fmt.Errorf("单元格坐标 (%d,%d) 超出 Excel 范围", cell.Row, cell.Column)
 		}
-		if cell.Kind != CellEmpty && cell.Value != nil {
-			switch cell.Value.(type) {
-			case string, int64, float64, bool:
-			default:
-				return fmt.Errorf("单元格 (%d,%d) 的值类型 %T 不支持", cell.Row, cell.Column, cell.Value)
-			}
+		if _, ok := knownCellKinds[cell.Kind]; !ok {
+			return fmt.Errorf("单元格 (%d,%d) 的类型 %q 不支持", cell.Row, cell.Column, cell.Kind)
+		}
+		if err := validateScalar(cell.Value); err != nil {
+			return fmt.Errorf("单元格 (%d,%d) 的值: %w", cell.Row, cell.Column, err)
+		}
+		if err := validateScalar(cell.FormulaValue); err != nil {
+			return fmt.Errorf("单元格 (%d,%d) 的公式缓存值: %w", cell.Row, cell.Column, err)
 		}
 		if cell.Style != nil {
 			if err := validateStyle(cell.Style); err != nil {
 				return fmt.Errorf("单元格 (%d,%d): %w", cell.Row, cell.Column, err)
+			}
+		}
+		for _, run := range cell.RichText {
+			if run.Style != nil {
+				if err := validateStyle(run.Style); err != nil {
+					return fmt.Errorf("单元格 (%d,%d) 富文本样式: %w", cell.Row, cell.Column, err)
+				}
 			}
 		}
 	}
@@ -266,6 +295,18 @@ func validateSheet(sheet *Sheet) error {
 		}
 	}
 	return nil
+}
+
+func validateScalar(value any) error {
+	if value == nil {
+		return nil
+	}
+	switch value.(type) {
+	case string, int64, float64, bool:
+		return nil
+	default:
+		return fmt.Errorf("类型 %T 不支持", value)
+	}
 }
 
 func validateStyle(style *Style) error {
@@ -303,7 +344,7 @@ func validateRange(r Range) error {
 	return nil
 }
 
-// KnownBorderStyles 是中性契约支持的边框线型集合，供各适配器校验。
+// KnownBorderStyles 是中性契约支持的边框线型集合，供各插件校验。
 var KnownBorderStyles = map[BorderStyle]struct{}{
 	BorderNone: {}, BorderThin: {}, BorderMedium: {}, BorderDashed: {},
 	BorderDotted: {}, BorderThick: {}, BorderDouble: {}, BorderHair: {},

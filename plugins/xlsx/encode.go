@@ -1,14 +1,14 @@
-// Package xlsx 把 tabf.Workbook 编码成 XLSX 文件（基于 Excelize）。
+// Package xlsx 实现 XLSX/OOXML 插件（基于 Excelize）。
 //
 // 写出端只负责中性契约到 OOXML 的映射：像素换算、样式去重、工作表名清洗、
-// 冻结窗格与公式重算标记。它不理解任何前端编辑引擎的私有字段。
+// 跨表公式引用重写与公式重算标记。它不理解任何前端编辑引擎的私有字段。
 package xlsx
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"sort"
 	"strconv"
@@ -21,43 +21,45 @@ import (
 	"github.com/go-tab/tabf"
 )
 
-// Encode 返回完整 XLSX 文件的字节。
-func Encode(workbook *tabf.Workbook) ([]byte, error) {
-	file, err := EncodeFile(workbook)
+// Encode 实现 plugin/v1.Encoder，把中性 IR 编码成 XLSX 字节。
+func (Plugin) Encode(ctx context.Context, wb *tabf.Workbook, opts tabf.Options) ([]byte, *tabf.ConvertReport, error) {
+	report := tabf.NewReport()
+	if err := ctx.Err(); err != nil {
+		return nil, report, err
+	}
+	file, err := encodeFile(wb, report)
 	if err != nil {
-		return nil, err
+		return nil, report, err
 	}
 	defer func() { _ = file.Close() }()
 	buffer, err := file.WriteToBuffer()
 	if err != nil {
-		return nil, fmt.Errorf("生成 XLSX: %w", err)
+		return nil, report, fmt.Errorf("生成 XLSX: %w", err)
 	}
-	return buffer.Bytes(), nil
+	return buffer.Bytes(), report, nil
 }
 
-// Write 把 XLSX 写到指定输出流。
-func Write(w io.Writer, workbook *tabf.Workbook) error {
-	file, err := EncodeFile(workbook)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = file.Close() }()
-	if _, err := file.WriteTo(w); err != nil {
-		return fmt.Errorf("写出 XLSX: %w", err)
-	}
-	return nil
-}
-
-// EncodeFile 返回可以继续编辑的 *excelize.File；调用方负责 Close。
-func EncodeFile(workbook *tabf.Workbook) (*excelize.File, error) {
-	if err := workbook.Validate(); err != nil {
+func encodeFile(wb *tabf.Workbook, report *tabf.ConvertReport) (*excelize.File, error) {
+	if err := wb.Validate(); err != nil {
 		return nil, err
 	}
-	names, err := sheetNames(workbook.Sheets)
+	names, nameMap, err := sheetNames(wb.Sheets)
 	if err != nil {
 		return nil, err
 	}
-	encoder := &encoder{file: excelize.NewFile(), styles: make(map[string]int)}
+	if wb.ID != "" {
+		report.Add("XLSX_WORKBOOK_ID", "$.id", "XLSX 不保存工作簿 ID")
+	}
+	for key := range wb.Extensions {
+		report.Add("XLSX_WORKBOOK_EXTENSIONS", "$.extensions."+key, "工作簿扩展不写入 XLSX")
+	}
+
+	encoder := &encoder{
+		file:    excelize.NewFile(),
+		styles:  make(map[string]int),
+		report:  report,
+		nameMap: nameMap,
+	}
 	success := false
 	defer func() {
 		if !success {
@@ -65,7 +67,7 @@ func EncodeFile(workbook *tabf.Workbook) (*excelize.File, error) {
 		}
 	}()
 
-	for i := range workbook.Sheets {
+	for i := range wb.Sheets {
 		if i == 0 {
 			if err := encoder.file.SetSheetName("Sheet1", names[0]); err != nil {
 				return nil, fmt.Errorf("命名工作表 %q: %w", names[0], err)
@@ -75,7 +77,7 @@ func EncodeFile(workbook *tabf.Workbook) (*excelize.File, error) {
 		}
 	}
 	activeSet := false
-	for i, sheet := range workbook.Sheets {
+	for i, sheet := range wb.Sheets {
 		switch sheet.Hidden {
 		case tabf.SheetHidden:
 			if err := encoder.file.SetSheetVisible(names[i], false); err != nil {
@@ -96,18 +98,18 @@ func EncodeFile(workbook *tabf.Workbook) (*excelize.File, error) {
 			}
 		}
 	}
-	if workbook.Name != "" {
-		if err := encoder.file.SetDocProps(&excelize.DocProperties{Title: workbook.Name}); err != nil {
+	if wb.Name != "" {
+		if err := encoder.file.SetDocProps(&excelize.DocProperties{Title: wb.Name}); err != nil {
 			return nil, fmt.Errorf("写入工作簿属性: %w", err)
 		}
 	}
 
-	for i, sheet := range workbook.Sheets {
+	for i, sheet := range wb.Sheets {
 		if err := encoder.writeSheet(names[i], sheet); err != nil {
 			return nil, fmt.Errorf("写入工作表 %q: %w", sheet.Name, err)
 		}
 	}
-	if hasFormula(workbook) {
+	if hasFormula(wb) {
 		if err := encoder.file.SetCalcProps(&excelize.CalcPropsOptions{
 			FullCalcOnLoad: boolPtr(true),
 			ForceFullCalc:  boolPtr(true),
@@ -121,11 +123,16 @@ func EncodeFile(workbook *tabf.Workbook) (*excelize.File, error) {
 }
 
 type encoder struct {
-	file   *excelize.File
-	styles map[string]int
+	file    *excelize.File
+	styles  map[string]int
+	report  *tabf.ConvertReport
+	nameMap map[string]string
 }
 
 func (e *encoder) writeSheet(name string, sheet *tabf.Sheet) error {
+	for key := range sheet.Extensions {
+		e.report.Add("XLSX_SHEET_EXTENSIONS", "$.sheets."+name+".extensions."+key, "工作表扩展不写入 XLSX")
+	}
 	for _, cell := range sheet.Cells {
 		address, err := excelize.CoordinatesToCellName(cell.Column+1, cell.Row+1)
 		if err != nil {
@@ -133,13 +140,28 @@ func (e *encoder) writeSheet(name string, sheet *tabf.Sheet) error {
 		}
 		if cell.Formula != "" {
 			formula := strings.TrimPrefix(cell.Formula, "=")
+			formula = rewriteFormula(formula, e.nameMap, e.report, address)
 			if err := e.file.SetCellFormula(name, address, formula); err != nil {
 				return fmt.Errorf("单元格 %s 公式: %w", address, err)
 			}
+			if cell.FormulaValue != nil {
+				e.report.Add("XLSX_FORMULA_CACHE", name+"!"+address, "Excelize 写出公式时不写缓存结果值")
+			}
+		} else if cell.Kind == tabf.CellError && cell.Error != "" {
+			if err := e.file.SetCellValue(name, address, cell.Error); err != nil {
+				return fmt.Errorf("单元格 %s 错误码: %w", address, err)
+			}
+			e.report.Add("XLSX_ERROR_CELL", name+"!"+address, "Excel 错误码按普通字符串写出")
 		} else if cell.Kind != tabf.CellEmpty && cell.Value != nil {
 			if err := e.file.SetCellValue(name, address, cell.Value); err != nil {
 				return fmt.Errorf("单元格 %s 值: %w", address, err)
 			}
+		}
+		if cell.Display != "" {
+			e.report.Add("XLSX_DISPLAY_VALUE", name+"!"+address, "格式化显示值由 Excel 依据数字格式重新生成")
+		}
+		if len(cell.RichText) > 0 {
+			e.report.Add("XLSX_RICH_TEXT", name+"!"+address, "富文本分段样式不写入 XLSX v0.1")
 		}
 		if cell.Style != nil {
 			styleID, err := e.styleID(cell.Style)
@@ -361,10 +383,12 @@ var excelBorderStyles = map[tabf.BorderStyle]int{
 	tabf.BorderSlantDashDot:     13,
 }
 
-// sheetNames 把中性工作表名清洗成 Excel 允许且互不冲突的名称。
-func sheetNames(sheets []*tabf.Sheet) ([]string, error) {
+// sheetNames 把中性工作表名清洗成 Excel 允许且互不冲突的名称，
+// 并返回「原始表名小写 → 清洗后名称」的映射，供跨表公式重写使用。
+func sheetNames(sheets []*tabf.Sheet) ([]string, map[string]string, error) {
 	used := make(map[string]struct{}, len(sheets))
 	names := make([]string, len(sheets))
+	nameMap := make(map[string]string, len(sheets))
 	for i, sheet := range sheets {
 		base := sanitizeSheetName(sheet.Name)
 		if base == "" {
@@ -379,13 +403,17 @@ func sheetNames(sheets []*tabf.Sheet) ([]string, error) {
 			tail := "_" + strconv.Itoa(suffix)
 			candidate = truncateUTF16(base, tabf.MaxSheetNameRunes-len(tail)) + tail
 			if candidate == "" {
-				return nil, errors.New("无法生成合法的工作表名")
+				return nil, nil, errors.New("无法生成合法的工作表名")
 			}
 		}
 		used[strings.ToLower(candidate)] = struct{}{}
 		names[i] = candidate
+		originalKey := strings.ToLower(sheet.Name)
+		if _, exists := nameMap[originalKey]; !exists {
+			nameMap[originalKey] = candidate
+		}
 	}
-	return names, nil
+	return names, nameMap, nil
 }
 
 func sanitizeSheetName(name string) string {

@@ -1,12 +1,13 @@
-// Package univer 把 Univer 1.6.x 的 IWorkbookData JSON 快照解码成 tabf.Workbook。
+// Package univer 实现 Univer 1.6.x IWorkbookData 快照插件。
 //
 // 只读取与电子表格内容直接相关的字段；插件私有资源（resources）、富文本对象（p）、
-// 图片图表、条件格式等不进入中性契约。字段语义参照 @univerjs/core@1.6.2 的
-// sheets/typedef.d.ts 与 types/interfaces/i-style-data.d.ts。
+// 图片图表、条件格式等不进入中性契约，但会写入 ConvertReport。字段语义参照
+// @univerjs/core@1.6.2 的 sheets/typedef.d.ts 与 types/interfaces/i-style-data.d.ts。
 package univer
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,9 +31,12 @@ const (
 type workbookSnapshot struct {
 	ID         string                     `json:"id"`
 	Name       string                     `json:"name"`
+	AppVersion string                     `json:"appVersion"`
+	Locale     string                     `json:"locale"`
 	SheetOrder []string                   `json:"sheetOrder"`
 	Sheets     map[string]sheetSnapshot   `json:"sheets"`
 	Styles     map[string]json.RawMessage `json:"styles"`
+	Resources  json.RawMessage            `json:"resources"`
 }
 
 type sheetSnapshot struct {
@@ -42,6 +46,10 @@ type sheetSnapshot struct {
 	Freeze             *freezeSnapshot               `json:"freeze"`
 	DefaultColumnWidth *float64                      `json:"defaultColumnWidth"`
 	DefaultRowHeight   *float64                      `json:"defaultRowHeight"`
+	DefaultStyle       json.RawMessage               `json:"defaultStyle"`
+	TabColor           json.RawMessage               `json:"tabColor"`
+	Filter             json.RawMessage               `json:"filter"`
+	Print              json.RawMessage               `json:"print"`
 	MergeData          []rangeSnapshot               `json:"mergeData"`
 	CellData           map[string]map[string]cellRef `json:"cellData"`
 	RowData            map[string]dimensionRef       `json:"rowData"`
@@ -49,10 +57,14 @@ type sheetSnapshot struct {
 }
 
 type cellRef struct {
-	V json.RawMessage `json:"v"`
-	T *int            `json:"t"`
-	F *string         `json:"f"`
-	S json.RawMessage `json:"s"`
+	V   json.RawMessage `json:"v"`
+	T   *int            `json:"t"`
+	F   *string         `json:"f"`
+	S   json.RawMessage `json:"s"`
+	P   json.RawMessage `json:"p"`
+	SI  json.RawMessage `json:"si"`
+	FT  json.RawMessage `json:"ft"`
+	Ref json.RawMessage `json:"ref"`
 }
 
 type dimensionRef struct {
@@ -162,21 +174,30 @@ func (v *onOff) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Decode 解析 Univer 快照字节流。
-func Decode(data []byte) (*tabf.Workbook, error) {
-	return DecodeReader(bytes.NewReader(data))
+// Decode 实现 plugin/v1.Decoder，把 Univer 快照解码成中性 IR。
+func (Plugin) Decode(ctx context.Context, data []byte, opts tabf.Options) (*tabf.Workbook, *tabf.ConvertReport, error) {
+	return decodeReader(ctx, bytes.NewReader(data), opts)
 }
 
-// DecodeReader 从流中解析 Univer 快照。
-func DecodeReader(r io.Reader) (*tabf.Workbook, error) {
+func decodeReader(ctx context.Context, r io.Reader, opts tabf.Options) (*tabf.Workbook, *tabf.ConvertReport, error) {
+	report := tabf.NewReport()
 	decoder := json.NewDecoder(r)
 	decoder.UseNumber()
 	var snapshot workbookSnapshot
 	if err := decoder.Decode(&snapshot); err != nil {
-		return nil, fmt.Errorf("解析 Univer 快照: %w", err)
+		return nil, report, fmt.Errorf("解析 Univer 快照: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, report, err
+	}
+	if opts.SchemaVersion != "" && snapshot.AppVersion != "" && snapshot.AppVersion != opts.SchemaVersion {
+		return nil, report, fmt.Errorf("Univer 快照 appVersion %q 与要求的 %q 不一致", snapshot.AppVersion, opts.SchemaVersion)
 	}
 	if len(snapshot.Sheets) == 0 {
-		return nil, errors.New("Univer 快照缺少 sheets")
+		return nil, report, errors.New("Univer 快照缺少 sheets")
+	}
+	if rawPresent(snapshot.Resources) {
+		report.Add("UNIVER_RESOURCES", "$.resources", "插件私有资源不进入 IR v1")
 	}
 
 	order := append([]string(nil), snapshot.SheetOrder...)
@@ -193,24 +214,33 @@ func DecodeReader(r io.Reader) (*tabf.Workbook, error) {
 		Name:   snapshot.Name,
 		Sheets: make([]*tabf.Sheet, 0, len(order)),
 	}
+	if snapshot.AppVersion != "" || snapshot.Locale != "" {
+		workbook.Extensions = map[string]json.RawMessage{}
+		if snapshot.AppVersion != "" {
+			workbook.Extensions["univer.appVersion"] = mustJSON(snapshot.AppVersion)
+		}
+		if snapshot.Locale != "" {
+			workbook.Extensions["univer.locale"] = mustJSON(snapshot.Locale)
+		}
+	}
 	for _, id := range order {
 		raw, exists := snapshot.Sheets[id]
 		if !exists {
-			return nil, fmt.Errorf("sheetOrder 中的 %q 不在 sheets 里", id)
+			return nil, report, fmt.Errorf("sheetOrder 中的 %q 不在 sheets 里", id)
 		}
-		sheet, err := decodeSheet(id, raw, resolver)
+		sheet, err := decodeSheet(id, raw, resolver, report)
 		if err != nil {
-			return nil, fmt.Errorf("解码工作表 %q: %w", id, err)
+			return nil, report, fmt.Errorf("解码工作表 %q: %w", id, err)
 		}
 		workbook.Sheets = append(workbook.Sheets, sheet)
 	}
 	if err := workbook.Validate(); err != nil {
-		return nil, fmt.Errorf("Univer 快照不合法: %w", err)
+		return nil, report, fmt.Errorf("Univer 快照不合法: %w", err)
 	}
-	return workbook, nil
+	return workbook, report, nil
 }
 
-func decodeSheet(id string, raw sheetSnapshot, resolver *styleResolver) (*tabf.Sheet, error) {
+func decodeSheet(id string, raw sheetSnapshot, resolver *styleResolver, report *tabf.ConvertReport) (*tabf.Sheet, error) {
 	name := raw.Name
 	if name == "" {
 		name = id
@@ -220,6 +250,20 @@ func decodeSheet(id string, raw sheetSnapshot, resolver *styleResolver) (*tabf.S
 		Name:    name,
 		Rows:    make(map[int]tabf.RowMeta),
 		Columns: make(map[int]tabf.ColumnMeta),
+	}
+	for _, item := range []struct {
+		code string
+		raw  json.RawMessage
+		path string
+	}{
+		{"UNIVER_DEFAULT_STYLE", raw.DefaultStyle, "$.sheets." + id + ".defaultStyle"},
+		{"UNIVER_TAB_COLOR", raw.TabColor, "$.sheets." + id + ".tabColor"},
+		{"UNIVER_FILTER", raw.Filter, "$.sheets." + id + ".filter"},
+		{"UNIVER_PRINT", raw.Print, "$.sheets." + id + ".print"},
+	} {
+		if rawPresent(item.raw) {
+			report.Add(item.code, item.path, "v0.1 未覆盖")
+		}
 	}
 	if raw.Hidden != nil {
 		switch *raw.Hidden {
@@ -265,7 +309,8 @@ func decodeSheet(id string, raw sheetSnapshot, resolver *styleResolver) (*tabf.S
 			if err != nil {
 				return nil, fmt.Errorf("非法的列下标 %q: %w", columnKey, err)
 			}
-			cell, err := decodeCell(row, column, cellRaw, resolver)
+			path := fmt.Sprintf("$.sheets.%s.cellData.%d.%d", id, row, column)
+			cell, err := decodeCell(row, column, cellRaw, resolver, report, path)
 			if err != nil {
 				return nil, err
 			}
@@ -323,7 +368,7 @@ func decodeDimensions(rows, columns map[string]dimensionRef, sheet *tabf.Sheet, 
 	return nil
 }
 
-func decodeCell(row, column int, raw cellRef, resolver *styleResolver) (*tabf.Cell, error) {
+func decodeCell(row, column int, raw cellRef, resolver *styleResolver, report *tabf.ConvertReport, path string) (*tabf.Cell, error) {
 	kind, value, err := decodeValue(raw.V, raw.T)
 	if err != nil {
 		return nil, fmt.Errorf("单元格 (%d,%d): %w", row, column, err)
@@ -332,21 +377,35 @@ func decodeCell(row, column int, raw cellRef, resolver *styleResolver) (*tabf.Ce
 	if raw.F != nil {
 		formula = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(*raw.F), "="))
 	}
+	if rawPresent(raw.P) {
+		report.Add("UNIVER_RICH_TEXT", path+".p", "富文本不进入 IR v1")
+	}
+	if rawPresent(raw.SI) {
+		report.Add("UNIVER_SHARED_FORMULA", path+".si", "共享公式不进入 IR v1")
+	}
+	if rawPresent(raw.FT) || rawPresent(raw.Ref) {
+		report.Add("UNIVER_ARRAY_FORMULA", path+".ft/ref", "数组公式不进入 IR v1")
+	}
 	style, err := resolver.resolve(raw.S)
 	if err != nil {
 		return nil, fmt.Errorf("单元格 (%d,%d) 样式: %w", row, column, err)
 	}
-	if kind == tabf.CellEmpty && formula == "" && style == nil {
+	hasUnsupported := rawPresent(raw.P) || rawPresent(raw.SI) || rawPresent(raw.FT) || rawPresent(raw.Ref)
+	if kind == tabf.CellEmpty && formula == "" && style == nil && !hasUnsupported {
 		return nil, nil
 	}
-	return &tabf.Cell{
+	cell := &tabf.Cell{
 		Row:     row,
 		Column:  column,
 		Kind:    kind,
 		Value:   value,
 		Formula: formula,
 		Style:   style,
-	}, nil
+	}
+	if formula != "" && value != nil {
+		cell.FormulaValue = value
+	}
+	return cell, nil
 }
 
 func decodeValue(raw json.RawMessage, cellType *int) (tabf.CellKind, any, error) {
@@ -706,4 +765,18 @@ func truncateRunes(text string, max int) string {
 		return text
 	}
 	return string(runes[:max])
+}
+
+func rawPresent(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) &&
+		!bytes.Equal(trimmed, []byte("{}")) && !bytes.Equal(trimmed, []byte("[]"))
+}
+
+func mustJSON(value any) json.RawMessage {
+	data, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	return data
 }

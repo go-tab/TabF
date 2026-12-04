@@ -1,0 +1,9 @@
+{
+  "name": "xlsx",
+  "version": "0.1.0",
+  "contract": "tabf-plugin/v1",
+  "formats": ["xlsx"],
+  "directions": ["decode", "encode"],
+  "capabilities": ["L0-values", "L1-layout", "L2-style", "L3-number-format"],
+  "importPath": "github.com/go-tab/tabf/plugins/xlsx"
+}
