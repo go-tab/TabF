@@ -55,10 +55,11 @@ func encodeFile(wb *tabf.Workbook, report *tabf.ConvertReport) (*excelize.File, 
 	}
 
 	encoder := &encoder{
-		file:    excelize.NewFile(),
-		styles:  make(map[string]int),
-		report:  report,
-		nameMap: nameMap,
+		file:     excelize.NewFile(),
+		styles:   make(map[string]int),
+		cfStyles: make(map[string]int),
+		report:   report,
+		nameMap:  nameMap,
 	}
 	success := false
 	defer func() {
@@ -123,10 +124,11 @@ func encodeFile(wb *tabf.Workbook, report *tabf.ConvertReport) (*excelize.File, 
 }
 
 type encoder struct {
-	file    *excelize.File
-	styles  map[string]int
-	report  *tabf.ConvertReport
-	nameMap map[string]string
+	file     *excelize.File
+	styles   map[string]int
+	cfStyles map[string]int
+	report   *tabf.ConvertReport
+	nameMap  map[string]string
 }
 
 func (e *encoder) writeSheet(name string, sheet *tabf.Sheet) error {
@@ -255,6 +257,9 @@ func (e *encoder) writeSheet(name string, sheet *tabf.Sheet) error {
 			return fmt.Errorf("冻结窗格: %w", err)
 		}
 	}
+	if err := e.writeConditionalFormats(name, sheet); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -266,7 +271,39 @@ func (e *encoder) styleID(style *tabf.Style) (int, error) {
 	if id, exists := e.styles[string(key)]; exists {
 		return id, nil
 	}
+	converted, err := excelStyle(style)
+	if err != nil {
+		return 0, err
+	}
+	id, err := e.file.NewStyle(converted)
+	if err != nil {
+		return 0, err
+	}
+	e.styles[string(key)] = id
+	return id, nil
+}
 
+func (e *encoder) conditionalStyleID(style *tabf.Style) (int, error) {
+	key, err := json.Marshal(style)
+	if err != nil {
+		return 0, err
+	}
+	if id, exists := e.cfStyles[string(key)]; exists {
+		return id, nil
+	}
+	converted, err := excelStyle(style)
+	if err != nil {
+		return 0, err
+	}
+	id, err := e.file.NewConditionalStyle(converted)
+	if err != nil {
+		return 0, err
+	}
+	e.cfStyles[string(key)] = id
+	return id, nil
+}
+
+func excelStyle(style *tabf.Style) (*excelize.Style, error) {
 	converted := &excelize.Style{}
 	font := &excelize.Font{}
 	fontChanged := false
@@ -348,7 +385,7 @@ func (e *encoder) styleID(style *tabf.Style) (int, error) {
 		}
 		index, exists := excelBorderStyles[side.border.Style]
 		if !exists {
-			return 0, fmt.Errorf("不支持的边框线型 %q", side.border.Style)
+			return nil, fmt.Errorf("不支持的边框线型 %q", side.border.Style)
 		}
 		converted.Border = append(converted.Border, excelize.Border{
 			Type:  side.name,
@@ -356,13 +393,221 @@ func (e *encoder) styleID(style *tabf.Style) (int, error) {
 			Color: excelColor(side.border.Color),
 		})
 	}
+	return converted, nil
+}
 
-	id, err := e.file.NewStyle(converted)
-	if err != nil {
-		return 0, err
+func (e *encoder) writeConditionalFormats(name string, sheet *tabf.Sheet) error {
+	for _, cf := range sheet.ConditionalFormats {
+		ref, err := conditionalRangeRef(cf.Ranges)
+		if err != nil {
+			return fmt.Errorf("条件格式 %q 区域: %w", cf.ID, err)
+		}
+		option, ok := e.conditionalOption(name, cf)
+		if !ok {
+			continue
+		}
+		if err := e.file.SetConditionalFormat(name, ref, []excelize.ConditionalFormatOptions{option}); err != nil {
+			return fmt.Errorf("写入条件格式 %q: %w", cf.ID, err)
+		}
 	}
-	e.styles[string(key)] = id
-	return id, nil
+	return nil
+}
+
+func (e *encoder) conditionalOption(sheetName string, cf *tabf.ConditionalFormat) (excelize.ConditionalFormatOptions, bool) {
+	option := excelize.ConditionalFormatOptions{StopIfTrue: cf.StopIfTrue}
+	path := "$.sheets." + sheetName + ".conditionalFormats." + cf.ID
+	if cf.Style != nil && !cf.Style.IsEmpty() {
+		id, err := e.conditionalStyleID(cf.Style)
+		if err != nil {
+			e.report.Add("XLSX_CONDITIONAL_FORMATTING", path, "条件格式样式无法创建: "+err.Error())
+			return option, false
+		}
+		option.Format = &id
+	}
+	firstCell, err := excelize.CoordinatesToCellName(cf.Ranges[0].StartColumn+1, cf.Ranges[0].StartRow+1)
+	if err != nil {
+		e.report.Add("XLSX_CONDITIONAL_FORMATTING", path, err.Error())
+		return option, false
+	}
+	switch cf.Kind {
+	case tabf.ConditionalCell:
+		option.Type = "cell"
+		option.Criteria = conditionalCriteria[cf.Operator]
+		if cf.Operator == "between" || cf.Operator == "notBetween" {
+			if len(cf.Values) > 0 {
+				option.MinValue = cf.Values[0]
+			}
+			if len(cf.Values) > 1 {
+				option.MaxValue = cf.Values[1]
+			}
+		} else if len(cf.Values) > 0 {
+			option.Value = cf.Values[0]
+		}
+	case tabf.ConditionalText:
+		option.Type = "text"
+		option.Criteria = conditionalCriteria[cf.Operator]
+		if len(cf.Values) > 0 {
+			option.Value = cf.Values[0]
+		}
+	case tabf.ConditionalTimePeriod:
+		option.Type = "time_period"
+		option.Criteria = conditionalCriteria[cf.Operator]
+	case tabf.ConditionalFormula:
+		option.Type = "formula"
+		if len(cf.Values) > 0 {
+			formula := strings.TrimPrefix(cf.Values[0], "=")
+			option.Criteria = rewriteFormula(formula, e.nameMap, e.report, firstCell)
+		}
+	case tabf.ConditionalAverage:
+		if cf.Operator == "equal" || cf.Operator == "notEqual" {
+			// Excelize 的 average 类型只能表达高于/低于平均；等值用公式条件精确表达。
+			option.Type = "formula"
+			operator := "="
+			if cf.Operator == "notEqual" {
+				operator = "<>"
+			}
+			option.Criteria = firstCell + operator + "AVERAGE(" + conditionalAbsoluteRangeRef(cf.Ranges) + ")"
+			break
+		}
+		option.Type = "average"
+		option.Criteria = "="
+		switch cf.Operator {
+		case "", "greaterThan", "greaterThanOrEqual":
+			option.AboveAverage = true
+		case "lessThan", "lessThanOrEqual":
+			option.AboveAverage = false
+		default:
+			e.report.Add("XLSX_CONDITIONAL_FORMATTING", path, "v0.1 不支持平均值条件 "+cf.Operator)
+			return option, false
+		}
+	case tabf.ConditionalIconSet:
+		option.Format = nil
+		option.Type = "icon_set"
+		if _, exists := excelizeIconStyles[cf.IconStyle]; !exists {
+			e.report.Add("XLSX_CONDITIONAL_FORMATTING", path, "Excelize 不支持图标集 "+cf.IconStyle)
+			return option, false
+		}
+		option.IconStyle = cf.IconStyle
+		option.IconsOnly = cf.IconsOnly
+		option.ReverseIcons = cf.ReverseIcons
+	case tabf.ConditionalUnique:
+		option.Type, option.Criteria = "unique", "="
+	case tabf.ConditionalDuplicate:
+		option.Type, option.Criteria = "duplicate", "="
+	case tabf.ConditionalTop, tabf.ConditionalBottom:
+		option.Type, option.Criteria = string(cf.Kind), "="
+		option.Percent = cf.Percent
+		if len(cf.Values) > 0 {
+			option.Value = cf.Values[0]
+		}
+	case tabf.ConditionalColorScale:
+		option.Format = nil
+		option.Criteria = "="
+		switch {
+		case cf.Min != nil && cf.Mid != nil && cf.Max != nil:
+			option.Type = "3_color_scale"
+			option.MidType, option.MidValue, option.MidColor = conditionalValueParts(cf.Mid)
+		case cf.Min != nil && cf.Max != nil:
+			option.Type = "2_color_scale"
+		default:
+			e.report.Add("XLSX_CONDITIONAL_FORMATTING", path, "色阶端点不是 2/3 个")
+			return option, false
+		}
+		option.MinType, option.MinValue, option.MinColor = conditionalValueParts(cf.Min)
+		option.MaxType, option.MaxValue, option.MaxColor = conditionalValueParts(cf.Max)
+	case tabf.ConditionalDataBar:
+		option.Format = nil
+		option.Type, option.Criteria = "data_bar", "="
+		if cf.Min != nil {
+			option.MinType, option.MinValue, _ = conditionalValueParts(cf.Min)
+		}
+		if cf.Max != nil {
+			option.MaxType, option.MaxValue, _ = conditionalValueParts(cf.Max)
+		}
+		option.BarColor = cf.BarColor
+		option.BarOnly = cf.BarOnly
+		option.BarSolid = cf.BarSolid
+	default:
+		e.report.Add("XLSX_CONDITIONAL_FORMATTING", path, "v0.1 不支持写出条件格式类型 "+string(cf.Kind))
+		return option, false
+	}
+	if option.Type == "cell" || option.Type == "text" || option.Type == "time_period" {
+		if option.Criteria == "" {
+			e.report.Add("XLSX_CONDITIONAL_FORMATTING", path, "v0.1 不支持条件操作符 "+cf.Operator)
+			return option, false
+		}
+	}
+	return option, true
+}
+
+func conditionalRangeRef(ranges []tabf.Range) (string, error) {
+	refs := make([]string, 0, len(ranges))
+	for _, item := range ranges {
+		start, err := excelize.CoordinatesToCellName(item.StartColumn+1, item.StartRow+1)
+		if err != nil {
+			return "", err
+		}
+		if item.StartRow == item.EndRow && item.StartColumn == item.EndColumn {
+			refs = append(refs, start)
+			continue
+		}
+		end, err := excelize.CoordinatesToCellName(item.EndColumn+1, item.EndRow+1)
+		if err != nil {
+			return "", err
+		}
+		refs = append(refs, start+":"+end)
+	}
+	return strings.Join(refs, " "), nil
+}
+
+func conditionalAbsoluteRangeRef(ranges []tabf.Range) string {
+	refs := make([]string, 0, len(ranges))
+	for _, item := range ranges {
+		startColumn, _ := excelize.ColumnNumberToName(item.StartColumn + 1)
+		endColumn, _ := excelize.ColumnNumberToName(item.EndColumn + 1)
+		refs = append(refs, fmt.Sprintf("$%s$%d:$%s$%d", startColumn, item.StartRow+1, endColumn, item.EndRow+1))
+	}
+	return strings.Join(refs, ",")
+}
+
+func conditionalValueParts(value *tabf.ConditionalValue) (valueType, rawValue, color string) {
+	if value == nil {
+		return "", "", ""
+	}
+	return value.Type, value.Value, value.Color
+}
+
+var excelizeIconStyles = map[string]struct{}{
+	"3Arrows": {}, "3ArrowsGray": {}, "3Flags": {}, "3Signs": {}, "3Stars": {},
+	"3Symbols": {}, "3Symbols2": {}, "3TrafficLights1": {}, "3TrafficLights2": {},
+	"3Triangles": {}, "4Arrows": {}, "4ArrowsGray": {}, "4Rating": {},
+	"4RedToBlack": {}, "4TrafficLights": {}, "5Arrows": {}, "5ArrowsGray": {},
+	"5Boxes": {}, "5Quarters": {}, "5Rating": {},
+}
+
+var conditionalCriteria = map[string]string{
+	"greaterThan":        ">",
+	"greaterThanOrEqual": ">=",
+	"lessThan":           "<",
+	"lessThanOrEqual":    "<=",
+	"equal":              "=",
+	"notEqual":           "!=",
+	"between":            "between",
+	"notBetween":         "not between",
+	"beginsWith":         "begins with",
+	"endsWith":           "ends with",
+	"containsText":       "containing",
+	"notContainsText":    "not containing",
+	"today":              "today",
+	"yesterday":          "yesterday",
+	"tomorrow":           "tomorrow",
+	"last7Days":          "last 7 days",
+	"thisMonth":          "this month",
+	"lastMonth":          "last month",
+	"nextMonth":          "continue month",
+	"thisWeek":           "this week",
+	"lastWeek":           "last week",
+	"nextWeek":           "continue week",
 }
 
 // excelBorderStyles 对应 Excelize NewStyle 文档中的 Border.Style 索引表。

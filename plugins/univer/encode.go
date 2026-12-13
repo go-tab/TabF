@@ -21,6 +21,7 @@ type encodedWorkbook struct {
 	SheetOrder []string                `json:"sheetOrder,omitempty"`
 	Styles     map[string]encodedStyle `json:"styles,omitempty"`
 	Sheets     map[string]encodedSheet `json:"sheets,omitempty"`
+	Resources  json.RawMessage         `json:"resources,omitempty"`
 }
 
 type encodedSheet struct {
@@ -103,6 +104,51 @@ type encodedBorder struct {
 	CL *encodedColor `json:"cl,omitempty"`
 }
 
+type encodedConditionalRule struct {
+	Ranges     []rangeSnapshot          `json:"ranges"`
+	CfID       string                   `json:"cfId"`
+	StopIfTrue bool                     `json:"stopIfTrue"`
+	Rule       encodedConditionalConfig `json:"rule"`
+}
+
+type encodedConditionalConfig struct {
+	Type        string        `json:"type"`
+	SubType     string        `json:"subType,omitempty"`
+	Operator    string        `json:"operator,omitempty"`
+	Value       any           `json:"value,omitempty"`
+	Style       *encodedStyle `json:"style,omitempty"`
+	IsBottom    bool          `json:"isBottom,omitempty"`
+	IsPercent   bool          `json:"isPercent,omitempty"`
+	IsShowValue bool          `json:"isShowValue,omitempty"`
+	Config      any           `json:"config,omitempty"`
+}
+
+type encodedConditionalValue struct {
+	Type  string `json:"type"`
+	Value any    `json:"value,omitempty"`
+}
+
+type encodedColorScaleEntry struct {
+	Index int                     `json:"index"`
+	Color string                  `json:"color"`
+	Value encodedConditionalValue `json:"value"`
+}
+
+type encodedDataBarConfig struct {
+	Min           encodedConditionalValue `json:"min"`
+	Max           encodedConditionalValue `json:"max"`
+	IsGradient    bool                    `json:"isGradient"`
+	PositiveColor string                  `json:"positiveColor"`
+	NativeColor   string                  `json:"nativeColor"`
+}
+
+type encodedIconConfig struct {
+	Operator string                   `json:"operator,omitempty"`
+	Value    *encodedConditionalValue `json:"value,omitempty"`
+	IconType string                   `json:"iconType"`
+	IconID   string                   `json:"iconId"`
+}
+
 // Encode 实现 plugin/v1.Encoder，把中性 IR 编码成 Univer IWorkbookData 快照。
 func (Plugin) Encode(ctx context.Context, wb *tabf.Workbook, opts tabf.Options) ([]byte, *tabf.ConvertReport, error) {
 	report := tabf.NewReport()
@@ -162,6 +208,11 @@ func (Plugin) Encode(ctx context.Context, wb *tabf.Workbook, opts tabf.Options) 
 		}
 		encoded.Sheets[sheetID] = encodedSheetData
 	}
+	resources, err := encodeConditionalResources(wb, report)
+	if err != nil {
+		return nil, report, err
+	}
+	encoded.Resources = resources
 
 	data, err := json.MarshalIndent(encoded, "", "  ")
 	if err != nil {
@@ -322,6 +373,175 @@ func encodeValue(value any, kind tabf.CellKind) (any, *int, error) {
 	default:
 		return nil, nil, fmt.Errorf("值类型 %T 不支持", value)
 	}
+}
+
+func encodeConditionalResources(wb *tabf.Workbook, report *tabf.ConvertReport) (json.RawMessage, error) {
+	bySheet := make(map[string][]encodedConditionalRule)
+	for i, sheet := range wb.Sheets {
+		if len(sheet.ConditionalFormats) == 0 {
+			continue
+		}
+		sheetID := sheet.ID
+		if sheetID == "" {
+			sheetID = fmt.Sprintf("sheet-%d", i+1)
+		}
+		for j, cf := range sheet.ConditionalFormats {
+			path := "$.sheets." + sheetID + ".conditionalFormats." + strconv.Itoa(j+1)
+			rule, ok := encodeConditionalRule(sheetID, j, cf, path, report)
+			if ok {
+				bySheet[sheetID] = append(bySheet[sheetID], rule)
+			}
+		}
+	}
+	if len(bySheet) == 0 {
+		return nil, nil
+	}
+	data, err := json.Marshal(map[string]any{univerConditionalFormattingPlugin: bySheet})
+	if err != nil {
+		return nil, fmt.Errorf("序列化 Univer 条件格式: %w", err)
+	}
+	return data, nil
+}
+
+func encodeConditionalRule(sheetID string, ruleIndex int, cf *tabf.ConditionalFormat, path string, report *tabf.ConvertReport) (encodedConditionalRule, bool) {
+	out := encodedConditionalRule{CfID: cf.ID, StopIfTrue: cf.StopIfTrue}
+	if out.CfID == "" {
+		out.CfID = fmt.Sprintf("cf-%s-%d", sheetID, ruleIndex+1)
+	}
+	for _, item := range cf.Ranges {
+		out.Ranges = append(out.Ranges, rangeSnapshot{
+			StartRow: item.StartRow, StartColumn: item.StartColumn,
+			EndRow: item.EndRow, EndColumn: item.EndColumn,
+		})
+	}
+	config := encodedConditionalConfig{}
+	switch cf.Kind {
+	case tabf.ConditionalCell:
+		config.Type, config.SubType, config.Operator = "highlightCell", "number", cf.Operator
+		config.Value = univerCFValues(cf.Values)
+	case tabf.ConditionalText:
+		config.Type, config.SubType, config.Operator = "highlightCell", "text", cf.Operator
+		if len(cf.Values) > 0 {
+			config.Value = cf.Values[0]
+		}
+	case tabf.ConditionalTimePeriod:
+		config.Type, config.SubType, config.Operator = "highlightCell", "timePeriod", cf.Operator
+	case tabf.ConditionalFormula:
+		config.Type, config.SubType = "highlightCell", "formula"
+		if len(cf.Values) > 0 {
+			config.Value = "=" + strings.TrimPrefix(cf.Values[0], "=")
+		}
+	case tabf.ConditionalAverage:
+		config.Type, config.SubType, config.Operator = "highlightCell", "average", cf.Operator
+	case tabf.ConditionalUnique:
+		config.Type, config.SubType = "highlightCell", "uniqueValues"
+	case tabf.ConditionalDuplicate:
+		config.Type, config.SubType = "highlightCell", "duplicateValues"
+	case tabf.ConditionalTop, tabf.ConditionalBottom:
+		config.Type, config.SubType = "highlightCell", "rank"
+		config.IsBottom = cf.Kind == tabf.ConditionalBottom
+		config.IsPercent = cf.Percent
+		config.Value = univerCFValues(cf.Values)
+	case tabf.ConditionalColorScale:
+		config.Type = "colorScale"
+		config.Config = univerColorScaleConfig(cf)
+	case tabf.ConditionalDataBar:
+		config.Type = "dataBar"
+		config.IsShowValue = !cf.BarOnly
+		config.Config = encodedDataBarConfig{
+			Min:           univerCFValueConfig(cf.Min),
+			Max:           univerCFValueConfig(cf.Max),
+			IsGradient:    !cf.BarSolid,
+			PositiveColor: univerCFColor(cf.BarColor),
+			NativeColor:   univerCFColor(cf.BarColor),
+		}
+	case tabf.ConditionalIconSet:
+		config.Type = "iconSet"
+		config.IsShowValue = !cf.IconsOnly
+		config.Config = []encodedIconConfig{{
+			IconType: cf.IconStyle,
+			IconID:   cf.IconStyle,
+		}}
+	default:
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path, "v0.1 不支持写回条件格式类型 "+string(cf.Kind))
+		return out, false
+	}
+	if cf.Style != nil {
+		style, changed := encodeStyle(cf.Style, path, report)
+		if changed {
+			config.Style = &style
+		}
+	}
+	out.Rule = config
+	return out, true
+}
+
+func univerColorScaleConfig(cf *tabf.ConditionalFormat) []encodedColorScaleEntry {
+	entries := []encodedColorScaleEntry{{
+		Index: 0,
+		Color: univerCFColor(conditionalMinColor(cf.Min)),
+		Value: univerCFValueConfig(cf.Min),
+	}}
+	if cf.Mid != nil {
+		entries = append(entries, encodedColorScaleEntry{
+			Index: 1, Color: univerCFColor(cf.Mid.Color), Value: univerCFValueConfig(cf.Mid),
+		})
+	}
+	lastIndex := len(entries)
+	entries = append(entries, encodedColorScaleEntry{
+		Index: lastIndex,
+		Color: univerCFColor(conditionalMinColor(cf.Max)),
+		Value: univerCFValueConfig(cf.Max),
+	})
+	return entries
+}
+
+func conditionalMinColor(value *tabf.ConditionalValue) string {
+	if value == nil {
+		return ""
+	}
+	return value.Color
+}
+
+func univerCFValueConfig(value *tabf.ConditionalValue) encodedConditionalValue {
+	if value == nil {
+		return encodedConditionalValue{Type: "num"}
+	}
+	return encodedConditionalValue{Type: value.Type, Value: univerCFValue(value.Value)}
+}
+
+func univerCFValues(values []string) any {
+	if len(values) == 0 {
+		return nil
+	}
+	if len(values) == 1 {
+		return univerCFValue(values[0])
+	}
+	items := make([]any, 0, len(values))
+	for _, value := range values {
+		items = append(items, univerCFValue(value))
+	}
+	return items
+}
+
+func univerCFValue(raw string) any {
+	if raw == "" {
+		return nil
+	}
+	if _, err := strconv.ParseFloat(raw, 64); err == nil {
+		return json.Number(raw)
+	}
+	return raw
+}
+
+func univerCFColor(color string) string {
+	if value := univerColor(color); value != nil {
+		return value.RGB
+	}
+	if color == "" {
+		return ""
+	}
+	return "#" + color
 }
 
 type styleTable struct {

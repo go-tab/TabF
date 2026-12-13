@@ -82,6 +82,120 @@ func TestEncodeBasicAndReport(t *testing.T) {
 	}
 }
 
+func TestEncodeConditionalFormats(t *testing.T) {
+	wb := &tabf.Workbook{
+		Sheets: []*tabf.Sheet{{
+			Name: "S",
+			ConditionalFormats: []*tabf.ConditionalFormat{
+				{
+					ID: "cf1", StopIfTrue: true,
+					Ranges: []tabf.Range{{StartRow: 0, EndRow: 9, StartColumn: 0, EndColumn: 0}},
+					Kind:   tabf.ConditionalCell, Operator: "greaterThan", Values: []string{"10"},
+					Style: &tabf.Style{Background: "FF0000", Bold: true},
+				},
+				{
+					ID:     "cf2",
+					Ranges: []tabf.Range{{StartRow: 0, EndRow: 9, StartColumn: 1, EndColumn: 1}},
+					Kind:   tabf.ConditionalColorScale,
+					Min:    &tabf.ConditionalValue{Type: "min", Color: "FF0000"},
+					Max:    &tabf.ConditionalValue{Type: "max", Color: "00FF00"},
+				},
+				{
+					ID:        "cf3",
+					Ranges:    []tabf.Range{{StartRow: 0, EndRow: 9, StartColumn: 2, EndColumn: 2}},
+					Kind:      tabf.ConditionalIconSet,
+					IconStyle: "3TrafficLights1",
+					IconsOnly: true,
+				},
+			},
+		}},
+	}
+	data, report, err := (Plugin{}).Encode(context.Background(), wb, tabf.Options{})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if report.HasCode("XLSX_CONDITIONAL_FORMATTING") {
+		t.Fatalf("有效图标集不应写入丢失报告，得到 %+v", report.Items)
+	}
+	file, err := excelize.OpenReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("打开 XLSX: %v", err)
+	}
+	defer func() { _ = file.Close() }()
+	formats, err := file.GetConditionalFormats("S")
+	if err != nil {
+		t.Fatalf("GetConditionalFormats: %v", err)
+	}
+	foundCell, foundScale, foundIcon := false, false, false
+	for _, options := range formats {
+		for _, option := range options {
+			if (option.Type == "cell" || option.Type == "cellIs") && option.Value == "10" {
+				foundCell = true
+			}
+			if option.Type == "2_color_scale" {
+				foundScale = true
+			}
+			if option.Type == "icon_set" && option.IconStyle == "3TrafficLights1" && option.IconsOnly {
+				foundIcon = true
+			}
+		}
+	}
+	if !foundCell || !foundScale || !foundIcon {
+		t.Fatalf("条件格式未完整写出: foundCell=%v foundScale=%v foundIcon=%v formats=%+v", foundCell, foundScale, foundIcon, formats)
+	}
+}
+
+func TestEncodeAverageEqualityAsFormula(t *testing.T) {
+	wb := &tabf.Workbook{
+		Sheets: []*tabf.Sheet{{
+			Name: "S",
+			ConditionalFormats: []*tabf.ConditionalFormat{
+				{
+					ID: "cf1", Kind: tabf.ConditionalAverage, Operator: "equal",
+					Ranges: []tabf.Range{{StartRow: 0, EndRow: 9, StartColumn: 0, EndColumn: 0}},
+				},
+				{
+					ID: "cf2", Kind: tabf.ConditionalAverage, Operator: "notEqual",
+					Ranges: []tabf.Range{{StartRow: 0, EndRow: 9, StartColumn: 1, EndColumn: 1}},
+				},
+			},
+		}},
+	}
+	data, report, err := (Plugin{}).Encode(context.Background(), wb, tabf.Options{})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if report.HasCode("XLSX_CONDITIONAL_FORMATTING") {
+		t.Fatalf("平均值等值条件不应写入丢失报告，得到 %+v", report.Items)
+	}
+	file, err := excelize.OpenReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("打开 XLSX: %v", err)
+	}
+	defer func() { _ = file.Close() }()
+	want := map[string]bool{
+		"A1=AVERAGE($A$1:$A$10)":  true,
+		"B1<>AVERAGE($B$1:$B$10)": true,
+	}
+	formats, err := file.GetConditionalFormats("S")
+	if err != nil {
+		t.Fatalf("GetConditionalFormats: %v", err)
+	}
+	for _, options := range formats {
+		for _, option := range options {
+			if option.Type != "formula" {
+				continue
+			}
+			if delete(want, strings.TrimPrefix(option.Criteria, "=")); len(want) == 0 {
+				break
+			}
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("缺少平均值等值公式条件 %v，formats=%+v", want, formats)
+	}
+}
+
 func TestEncodeValidationErrors(t *testing.T) {
 	cases := []*tabf.Workbook{
 		{Sheets: nil},

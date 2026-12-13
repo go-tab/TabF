@@ -19,13 +19,14 @@ var knownDirections = map[tabf.Direction]struct{}{
 }
 
 var knownCapabilities = map[tabf.Capability]struct{}{
-	tabf.CapValues:       {},
-	tabf.CapLayout:       {},
-	tabf.CapStyle:        {},
-	tabf.CapNumberFormat: {},
-	tabf.CapRichContent:  {},
-	tabf.CapStructure:    {},
-	tabf.CapHeavyObjects: {},
+	tabf.CapValues:            {},
+	tabf.CapLayout:            {},
+	tabf.CapStyle:             {},
+	tabf.CapConditionalFormat: {},
+	tabf.CapNumberFormat:      {},
+	tabf.CapRichContent:       {},
+	tabf.CapStructure:         {},
+	tabf.CapHeavyObjects:      {},
 }
 
 // Validate 校验插件描述。Register 与 manifest 解析共用同一套规则，

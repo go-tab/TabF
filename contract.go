@@ -20,13 +20,14 @@ const (
 type Capability string
 
 const (
-	CapValues       Capability = "L0-values"
-	CapLayout       Capability = "L1-layout"
-	CapStyle        Capability = "L2-style"
-	CapNumberFormat Capability = "L3-number-format"
-	CapRichContent  Capability = "L4-rich-content"
-	CapStructure    Capability = "L5-structure"
-	CapHeavyObjects Capability = "L6-heavy-objects"
+	CapValues            Capability = "L0-values"
+	CapLayout            Capability = "L1-layout"
+	CapStyle             Capability = "L2-style"
+	CapConditionalFormat Capability = "L2-conditional-format"
+	CapNumberFormat      Capability = "L3-number-format"
+	CapRichContent       Capability = "L4-rich-content"
+	CapStructure         Capability = "L5-structure"
+	CapHeavyObjects      Capability = "L6-heavy-objects"
 )
 
 // Capabilities 是插件能力集合。

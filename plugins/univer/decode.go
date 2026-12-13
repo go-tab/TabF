@@ -1,8 +1,9 @@
 // Package univer 实现 Univer 1.6.x IWorkbookData 快照插件。
 //
-// 只读取与电子表格内容直接相关的字段；插件私有资源（resources）、富文本对象（p）、
-// 图片图表、条件格式等不进入中性契约，但会写入 ConvertReport。字段语义参照
-// @univerjs/core@1.6.2 的 sheets/typedef.d.ts 与 types/interfaces/i-style-data.d.ts。
+// 只读取与电子表格内容直接相关的字段；富文本对象（p）、图片图表等不进入中性契约，
+// 但会写入 ConvertReport。resources 中的条件格式会解码进 IR，其他插件私有资源仍报告。
+// 字段语义参照 @univerjs/core@1.6.2 的 sheets/typedef.d.ts、
+// types/interfaces/i-style-data.d.ts 与 sheets-conditional-formatting 的模型定义。
 package univer
 
 import (
@@ -196,10 +197,6 @@ func decodeReader(ctx context.Context, r io.Reader, opts tabf.Options) (*tabf.Wo
 	if len(snapshot.Sheets) == 0 {
 		return nil, report, errors.New("Univer 快照缺少 sheets")
 	}
-	if rawPresent(snapshot.Resources) {
-		report.Add("UNIVER_RESOURCES", "$.resources", "插件私有资源不进入 IR v1")
-	}
-
 	order := append([]string(nil), snapshot.SheetOrder...)
 	if len(order) == 0 {
 		for id := range snapshot.Sheets {
@@ -209,6 +206,10 @@ func decodeReader(ctx context.Context, r io.Reader, opts tabf.Options) (*tabf.Wo
 	}
 
 	resolver := &styleResolver{raw: snapshot.Styles, cache: make(map[string]*tabf.Style)}
+	conditional, otherResources := decodeConditionalFormats(snapshot.Resources, resolver, report)
+	if otherResources {
+		report.Add("UNIVER_RESOURCES", "$.resources", "其他插件私有资源不进入 IR v1")
+	}
 	workbook := &tabf.Workbook{
 		ID:     snapshot.ID,
 		Name:   snapshot.Name,
@@ -232,6 +233,7 @@ func decodeReader(ctx context.Context, r io.Reader, opts tabf.Options) (*tabf.Wo
 		if err != nil {
 			return nil, report, fmt.Errorf("解码工作表 %q: %w", id, err)
 		}
+		sheet.ConditionalFormats = conditional[id]
 		workbook.Sheets = append(workbook.Sheets, sheet)
 	}
 	if err := workbook.Validate(); err != nil {
@@ -732,6 +734,285 @@ func normalizeColor(raw string) string {
 		}
 	}
 	return strings.ToUpper(text)
+}
+
+const univerConditionalFormattingPlugin = "SHEET_CONDITIONAL_FORMATTING_PLUGIN"
+
+type conditionalRuleSnapshot struct {
+	Ranges     []rangeSnapshot           `json:"ranges"`
+	CfID       string                    `json:"cfId"`
+	StopIfTrue bool                      `json:"stopIfTrue"`
+	Rule       conditionalConfigSnapshot `json:"rule"`
+}
+
+type conditionalConfigSnapshot struct {
+	Type        string          `json:"type"`
+	SubType     string          `json:"subType"`
+	Operator    string          `json:"operator"`
+	Value       json.RawMessage `json:"value"`
+	Style       json.RawMessage `json:"style"`
+	IsBottom    bool            `json:"isBottom"`
+	IsPercent   bool            `json:"isPercent"`
+	IsShowValue bool            `json:"isShowValue"`
+	Config      json.RawMessage `json:"config"`
+}
+
+type conditionalValueSnapshot struct {
+	Type  string          `json:"type"`
+	Value json.RawMessage `json:"value"`
+}
+
+// decodeConditionalFormats 读取 Univer 条件格式插件资源。未识别的规则写报告，不静默丢弃。
+func decodeConditionalFormats(raw json.RawMessage, resolver *styleResolver, report *tabf.ConvertReport) (map[string][]*tabf.ConditionalFormat, bool) {
+	if !rawPresent(raw) {
+		return nil, false
+	}
+	var resources map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &resources); err != nil {
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", "$.resources", "resources 不是合法 JSON 对象: "+err.Error())
+		return nil, false
+	}
+	rulesRaw, exists := resources[univerConditionalFormattingPlugin]
+	if !exists {
+		return nil, true
+	}
+	delete(resources, univerConditionalFormattingPlugin)
+	otherResources := len(resources) > 0
+
+	var bySheet map[string][]conditionalRuleSnapshot
+	if err := json.Unmarshal(rulesRaw, &bySheet); err != nil {
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", "$.resources."+univerConditionalFormattingPlugin, "条件格式资源不是合法 JSON: "+err.Error())
+		return nil, otherResources
+	}
+	result := make(map[string][]*tabf.ConditionalFormat, len(bySheet))
+	for sheetID, rules := range bySheet {
+		for i, item := range rules {
+			path := fmt.Sprintf("$.resources.%s.%s.%d", univerConditionalFormattingPlugin, sheetID, i)
+			cf := decodeConditionalRule(item, resolver, report, path)
+			if cf == nil {
+				continue
+			}
+			result[sheetID] = append(result[sheetID], cf)
+		}
+	}
+	return result, otherResources
+}
+
+func decodeConditionalRule(item conditionalRuleSnapshot, resolver *styleResolver, report *tabf.ConvertReport, path string) *tabf.ConditionalFormat {
+	cf := &tabf.ConditionalFormat{
+		ID:         item.CfID,
+		StopIfTrue: item.StopIfTrue,
+	}
+	for _, itemRange := range item.Ranges {
+		cf.Ranges = append(cf.Ranges, tabf.Range{
+			StartRow:    itemRange.StartRow,
+			StartColumn: itemRange.StartColumn,
+			EndRow:      itemRange.EndRow,
+			EndColumn:   itemRange.EndColumn,
+		})
+	}
+	rule := item.Rule
+	switch rule.Type {
+	case "highlightCell":
+		if !decodeHighlightRule(cf, rule, resolver, report, path) {
+			return nil
+		}
+	case "dataBar":
+		if !decodeDataBarRule(cf, rule, report, path) {
+			return nil
+		}
+	case "colorScale":
+		if !decodeColorScaleRule(cf, rule, report, path) {
+			return nil
+		}
+	case "iconSet":
+		if !decodeIconSetRule(cf, rule, report, path) {
+			return nil
+		}
+	default:
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule", "v0.1 不支持条件格式类型 "+rule.Type)
+		return nil
+	}
+	if cf.Style != nil && cf.Style.IsEmpty() {
+		cf.Style = nil
+	}
+	return cf
+}
+
+func decodeHighlightRule(cf *tabf.ConditionalFormat, rule conditionalConfigSnapshot, resolver *styleResolver, report *tabf.ConvertReport, path string) bool {
+	style, err := resolver.resolve(rule.Style)
+	if err != nil {
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule.style", "条件格式样式无法解析: "+err.Error())
+	}
+	cf.Style = style
+	cf.Operator = rule.Operator
+	cf.Values = conditionalValues(rule.Value)
+	switch rule.SubType {
+	case "number":
+		cf.Kind = tabf.ConditionalCell
+	case "text":
+		cf.Kind = tabf.ConditionalText
+	case "timePeriod":
+		cf.Kind = tabf.ConditionalTimePeriod
+	case "formula":
+		cf.Kind = tabf.ConditionalFormula
+	case "average":
+		cf.Kind = tabf.ConditionalAverage
+	case "rank":
+		if rule.IsBottom {
+			cf.Kind = tabf.ConditionalBottom
+		} else {
+			cf.Kind = tabf.ConditionalTop
+		}
+		cf.Percent = rule.IsPercent
+	case "uniqueValues":
+		cf.Kind = tabf.ConditionalUnique
+	case "duplicateValues":
+		cf.Kind = tabf.ConditionalDuplicate
+	default:
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule.subType", "v0.1 不支持高亮条件 "+rule.SubType)
+		return false
+	}
+	return true
+}
+
+func decodeDataBarRule(cf *tabf.ConditionalFormat, rule conditionalConfigSnapshot, report *tabf.ConvertReport, path string) bool {
+	var config struct {
+		Min           conditionalValueSnapshot `json:"min"`
+		Max           conditionalValueSnapshot `json:"max"`
+		IsGradient    bool                     `json:"isGradient"`
+		PositiveColor string                   `json:"positiveColor"`
+	}
+	if err := json.Unmarshal(rule.Config, &config); err != nil {
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule.config", "数据条配置无法解析: "+err.Error())
+		return false
+	}
+	cf.Kind = tabf.ConditionalDataBar
+	cf.Min = conditionalValue(config.Min)
+	cf.Max = conditionalValue(config.Max)
+	cf.BarColor = normalizeColor(config.PositiveColor)
+	cf.BarOnly = !rule.IsShowValue
+	cf.BarSolid = !config.IsGradient
+	return true
+}
+
+func decodeColorScaleRule(cf *tabf.ConditionalFormat, rule conditionalConfigSnapshot, report *tabf.ConvertReport, path string) bool {
+	var entries []struct {
+		Index int                      `json:"index"`
+		Color string                   `json:"color"`
+		Value conditionalValueSnapshot `json:"value"`
+	}
+	if err := json.Unmarshal(rule.Config, &entries); err != nil {
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule.config", "色阶配置无法解析: "+err.Error())
+		return false
+	}
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Index < entries[j].Index })
+	if len(entries) < 2 {
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule.config", "色阶至少需要 2 个端点")
+		return false
+	}
+	if len(entries) > 3 {
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule.config", fmt.Sprintf("%d 段色阶降级为 3 段", len(entries)))
+	}
+	cf.Kind = tabf.ConditionalColorScale
+	value := conditionalValue(entries[0].Value)
+	value.Color = normalizeColor(entries[0].Color)
+	cf.Min = value
+	last := entries[len(entries)-1]
+	value = conditionalValue(last.Value)
+	value.Color = normalizeColor(last.Color)
+	cf.Max = value
+	if len(entries) >= 3 {
+		mid := entries[len(entries)/2]
+		value = conditionalValue(mid.Value)
+		value.Color = normalizeColor(mid.Color)
+		cf.Mid = value
+	}
+	return true
+}
+
+func decodeIconSetRule(cf *tabf.ConditionalFormat, rule conditionalConfigSnapshot, report *tabf.ConvertReport, path string) bool {
+	var config []struct {
+		IconType string                   `json:"iconType"`
+		IconID   string                   `json:"iconId"`
+		Operator string                   `json:"operator"`
+		Value    conditionalValueSnapshot `json:"value"`
+	}
+	if err := json.Unmarshal(rule.Config, &config); err != nil {
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule.config", "图标集配置无法解析: "+err.Error())
+		return false
+	}
+	if len(config) == 0 {
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule.config", "图标集缺少图标配置")
+		return false
+	}
+	iconType := config[0].IconType
+	if _, exists := excelIconStyles[iconType]; !exists {
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule.config", "Excelize 不支持图标集 "+iconType)
+		return false
+	}
+	cf.Kind = tabf.ConditionalIconSet
+	cf.IconStyle = iconType
+	cf.IconsOnly = !rule.IsShowValue
+	report.Add("UNIVER_CONDITIONAL_FORMATTING", path+".rule.config", "Excelize 使用预设阈值，自定义图标阈值未写出")
+	return true
+}
+
+var excelIconStyles = map[string]struct{}{
+	"3Arrows": {}, "3ArrowsGray": {}, "3Flags": {}, "3Signs": {}, "3Stars": {},
+	"3Symbols": {}, "3Symbols2": {}, "3TrafficLights1": {}, "3TrafficLights2": {},
+	"3Triangles": {}, "4Arrows": {}, "4ArrowsGray": {}, "4Rating": {},
+	"4RedToBlack": {}, "4TrafficLights": {}, "5Arrows": {}, "5ArrowsGray": {},
+	"5Boxes": {}, "5Quarters": {}, "5Rating": {},
+}
+
+func conditionalValue(raw conditionalValueSnapshot) *tabf.ConditionalValue {
+	return &tabf.ConditionalValue{
+		Type:  raw.Type,
+		Value: conditionalScalar(raw.Value),
+	}
+}
+
+func conditionalValues(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return nil
+		}
+		values := make([]string, 0, len(items))
+		for _, item := range items {
+			values = append(values, conditionalScalar(item))
+		}
+		return values
+	}
+	if value := conditionalScalar(trimmed); value != "" {
+		return []string{value}
+	}
+	return nil
+}
+
+func conditionalScalar(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(trimmed, &text); err == nil {
+		return strings.TrimPrefix(text, "=")
+	}
+	var number json.Number
+	if err := json.Unmarshal(trimmed, &number); err == nil {
+		return number.String()
+	}
+	var flag bool
+	if err := json.Unmarshal(trimmed, &flag); err == nil {
+		return strconv.FormatBool(flag)
+	}
+	return ""
 }
 
 func parseIndex(key string) (int, error) {

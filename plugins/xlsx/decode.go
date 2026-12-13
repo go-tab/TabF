@@ -121,6 +121,11 @@ func (d *decoder) decodeSheet(name string) (*tabf.Sheet, error) {
 	if err := d.decodeDimensions(name, sheet, endRow); err != nil {
 		return nil, err
 	}
+	formats, err := d.file.GetConditionalFormats(name)
+	if err != nil {
+		return nil, err
+	}
+	sheet.ConditionalFormats = d.decodeConditionalFormats(name, formats)
 	sort.Slice(sheet.Cells, func(i, j int) bool {
 		if sheet.Cells[i].Row != sheet.Cells[j].Row {
 			return sheet.Cells[i].Row < sheet.Cells[j].Row
@@ -360,6 +365,165 @@ func (d *decoder) styleAt(sheet, address, path string) (*tabf.Style, error) {
 	style := convertStyle(raw, path, d.report)
 	d.styleCache[index] = style
 	return style, nil
+}
+
+func (d *decoder) decodeConditionalFormats(sheet string, formats map[string][]excelize.ConditionalFormatOptions) []*tabf.ConditionalFormat {
+	refs := make([]string, 0, len(formats))
+	for ref := range formats {
+		refs = append(refs, ref)
+	}
+	sort.Strings(refs)
+	var result []*tabf.ConditionalFormat
+	for i, ref := range refs {
+		ranges, err := parseConditionalRanges(ref)
+		if err != nil {
+			d.report.Add("XLSX_CONDITIONAL_FORMATTING", "$.sheets."+sheet+".conditionalFormats."+ref, "区域无法解析: "+err.Error())
+			continue
+		}
+		for j, option := range formats[ref] {
+			path := fmt.Sprintf("$.sheets.%s.conditionalFormats.%s.%d", sheet, ref, j)
+			cf := d.decodeConditionalOption(path, i, j, option)
+			if cf == nil {
+				continue
+			}
+			cf.Ranges = ranges
+			result = append(result, cf)
+		}
+	}
+	return result
+}
+
+func (d *decoder) decodeConditionalOption(path string, rangeIndex, ruleIndex int, option excelize.ConditionalFormatOptions) *tabf.ConditionalFormat {
+	cf := &tabf.ConditionalFormat{
+		ID:         fmt.Sprintf("cf-%d-%d", rangeIndex+1, ruleIndex+1),
+		StopIfTrue: option.StopIfTrue,
+	}
+	if option.Format != nil {
+		style, err := d.file.GetConditionalStyle(*option.Format)
+		if err != nil {
+			d.report.Add("XLSX_CONDITIONAL_FORMATTING", path, "条件格式样式无法读取: "+err.Error())
+		} else {
+			cf.Style = convertStyle(style, path, d.report)
+		}
+	}
+	switch option.Type {
+	case "cell":
+		cf.Kind = tabf.ConditionalCell
+		cf.Operator = reverseConditionalCriteria[option.Criteria]
+		if cf.Operator == "" {
+			cf.Operator = option.Criteria
+		}
+		if option.MinValue != "" || option.MaxValue != "" {
+			cf.Values = []string{option.MinValue, option.MaxValue}
+		} else if option.Value != "" {
+			cf.Values = []string{option.Value}
+		}
+	case "text":
+		cf.Kind = tabf.ConditionalText
+		cf.Operator = reverseConditionalCriteria[option.Criteria]
+		cf.Values = []string{option.Value}
+	case "time_period":
+		cf.Kind = tabf.ConditionalTimePeriod
+		cf.Operator = reverseConditionalCriteria[option.Criteria]
+	case "formula":
+		cf.Kind = tabf.ConditionalFormula
+		expression := option.Criteria
+		if expression == "" {
+			expression = option.Value
+		}
+		cf.Values = []string{strings.TrimPrefix(expression, "=")}
+	case "average":
+		cf.Kind = tabf.ConditionalAverage
+		cf.Operator = "greaterThan"
+		if !option.AboveAverage {
+			cf.Operator = "lessThan"
+		}
+	case "unique":
+		cf.Kind = tabf.ConditionalUnique
+	case "duplicate":
+		cf.Kind = tabf.ConditionalDuplicate
+	case "top":
+		cf.Kind = tabf.ConditionalTop
+		cf.Percent = option.Percent
+		cf.Values = []string{option.Value}
+	case "bottom":
+		cf.Kind = tabf.ConditionalBottom
+		cf.Percent = option.Percent
+		cf.Values = []string{option.Value}
+	case "2_color_scale", "3_color_scale":
+		cf.Kind = tabf.ConditionalColorScale
+		cf.Min = xlsxConditionalValue(option.MinType, option.MinValue, option.MinColor)
+		cf.Max = xlsxConditionalValue(option.MaxType, option.MaxValue, option.MaxColor)
+		if option.Type == "3_color_scale" {
+			cf.Mid = xlsxConditionalValue(option.MidType, option.MidValue, option.MidColor)
+		}
+	case "data_bar":
+		cf.Kind = tabf.ConditionalDataBar
+		cf.Min = xlsxConditionalValue(option.MinType, option.MinValue, "")
+		cf.Max = xlsxConditionalValue(option.MaxType, option.MaxValue, "")
+		cf.BarColor = excelColor(option.BarColor)
+		cf.BarOnly = option.BarOnly
+		cf.BarSolid = option.BarSolid
+	case "icon_set", "iconSet":
+		cf.Kind = tabf.ConditionalIconSet
+		cf.IconStyle = option.IconStyle
+		cf.IconsOnly = option.IconsOnly
+		cf.ReverseIcons = option.ReverseIcons
+	default:
+		d.report.Add("XLSX_CONDITIONAL_FORMATTING", path, "v0.1 不支持读回条件格式类型 "+option.Type)
+		return nil
+	}
+	if cf.Style != nil && cf.Style.IsEmpty() {
+		cf.Style = nil
+	}
+	return cf
+}
+
+func xlsxConditionalValue(valueType, rawValue, color string) *tabf.ConditionalValue {
+	return &tabf.ConditionalValue{
+		Type:  valueType,
+		Value: rawValue,
+		Color: excelColor(color),
+	}
+}
+
+func parseConditionalRanges(ref string) ([]tabf.Range, error) {
+	ranges := make([]tabf.Range, 0, 1)
+	for _, part := range strings.Fields(ref) {
+		cells := strings.Split(part, ":")
+		startColumn, startRow, err := excelize.CellNameToCoordinates(cells[0])
+		if err != nil {
+			return nil, err
+		}
+		endColumn, endRow := startColumn, startRow
+		if len(cells) > 1 {
+			endColumn, endRow, err = excelize.CellNameToCoordinates(cells[1])
+			if err != nil {
+				return nil, err
+			}
+		}
+		ranges = append(ranges, tabf.Range{
+			StartRow: startRow - 1, StartColumn: startColumn - 1,
+			EndRow: endRow - 1, EndColumn: endColumn - 1,
+		})
+	}
+	return ranges, nil
+}
+
+var reverseConditionalCriteria = map[string]string{
+	">": "greaterThan", "greater than": "greaterThan",
+	">=": "greaterThanOrEqual", "greater than or equal to": "greaterThanOrEqual",
+	"<": "lessThan", "less than": "lessThan",
+	"<=": "lessThanOrEqual", "less than or equal to": "lessThanOrEqual",
+	"=": "equal", "==": "equal", "equal to": "equal",
+	"!=": "notEqual", "<>": "notEqual", "not equal to": "notEqual",
+	"between": "between", "not between": "notBetween",
+	"begins with": "beginsWith", "ends with": "endsWith",
+	"containing": "containsText", "not containing": "notContainsText",
+	"today": "today", "yesterday": "yesterday", "tomorrow": "tomorrow",
+	"last 7 days": "last7Days", "this month": "thisMonth", "last month": "lastMonth",
+	"continue month": "nextMonth", "this week": "thisWeek", "last week": "lastWeek",
+	"continue week": "nextWeek",
 }
 
 func convertStyle(raw *excelize.Style, path string, report *tabf.ConvertReport) *tabf.Style {

@@ -152,7 +152,7 @@ tabf version
 
 - `plugin/v1` 定义 `ContractVersion = "tabf-plugin/v1"`、`Descriptor`、`Decoder` / `Encoder` 接口，以及 `Register` / `Resolve` / `List` 进程内注册表。
 - 每个插件在 `plugins/<name>/plugin.json` 声明 `name`、`version`、`contract`、`formats`、`directions`、`capabilities`、`importPath`；结构约束见 [`plugin/v1/plugin.schema.json`](plugin/v1/plugin.schema.json)，Go 侧由 `pluginv1.ParseManifest` / `Descriptor.Validate` 作为权威校验。
-- 能力分层：`L0-values` / `L1-layout` / `L2-style` / `L3-number-format` / `L4-rich-content` / `L5-structure` / `L6-heavy-objects`。
+- 能力分层：`L0-values` / `L1-layout` / `L2-style` / `L2-conditional-format` / `L3-number-format` / `L4-rich-content` / `L5-structure` / `L6-heavy-objects`。
 - **生成期发现**：`go generate ./...` 调用 `internal/genplugins` 扫描所有 manifest，校验目录名、导入路径与 `name@version` 唯一性，并生成 `cmd/tabf/plugins_gen.go` 的 blank import 清单。生成文件随仓库提交，因此 `go build ./...` 不需要先跑生成器。
 - `plugins.Manifests()` 通过 `go:embed` 提供只读 manifest 目录，测试会校验它与运行期注册表完全一致。
 
@@ -176,9 +176,9 @@ tabf version
 - 颜色用不含 `#` 的 `RRGGBB`；`Cell.Formula` 保存不带前导 `=` 的表达式；
 - `Cell` 支持 `FormulaValue`、`Display`、`Error`、`RichText`、`Extensions`，`Workbook.Validate()` 在写出前校验坐标、区域、可见性等 Excel 硬限制。
 
-v0.1 覆盖工作表顺序 / 名称 / 隐藏状态、稀疏单元格、字符串 / 数字 / 布尔 / 错误码、公式、合并区域、行高列宽、行列隐藏、冻结窗格，以及常用样式（字体、字号、粗斜体、下划线、删除线、字色、底色、对齐、自动换行、旋转、数字格式、四边边框）。
+v0.1 覆盖工作表顺序 / 名称 / 隐藏状态、稀疏单元格、字符串 / 数字 / 布尔 / 错误码、公式、合并区域、行高列宽、行列隐藏、冻结窗格，以及常用样式（字体、字号、粗斜体、下划线、删除线、字色、底色、对齐、自动换行、旋转、数字格式、四边边框）。条件格式在 Univer 与 XLSX 双向编解码，支持数值 / 文本 / 公式 / 平均 / 排名 / 唯一值 / 重复值 / 时间规则、2/3 色阶、数据条与 Excel 预设图标集；规则优先级按 Univer 数组顺序保留，XLSX 读回时按区域与规则顺序还原。平均值 `equal` / `notEqual` 在 XLSX 中用公式表达。
 
-不进入 IR v1 的内容会在 `ConvertReport` 中明确记录，而不是静默丢失：富文本分段样式、图片 / 图表 / 条件格式 / 批注、Univer `resources` 私有资源、共享公式与数组公式、公式缓存值、跨表公式中的外部引用、XLSX 主题色与未映射的边框 / 数字格式等。XLSX 侧不合法的工作表名会被清洗成唯一合法名称并相应重写跨表引用。
+不进入 IR v1 的内容会在 `ConvertReport` 中明确记录，而不是静默丢失：富文本分段样式、图片 / 图表 / 批注、Univer 其他 `resources` 私有资源、共享公式与数组公式、公式缓存值、跨表公式中的外部引用、XLSX 主题色与未映射的边框 / 数字格式等。条件格式中缺少配置或非 Excelize 预设的图标集、不可映射的平均值操作符会记 `UNIVER_CONDITIONAL_FORMATTING`；图标集自定义阈值按预设图标集降级，超过 3 段的色阶取首 / 中 / 末降级为 3 段并报告。XLSX → Univer 会读回已知条件格式，未识别类型记 `XLSX_CONDITIONAL_FORMATTING`。XLSX 侧不合法的工作表名会被清洗成唯一合法名称并相应重写跨表引用。
 
 ## 设计边界
 

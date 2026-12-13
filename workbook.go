@@ -160,6 +160,56 @@ type Range struct {
 	EndColumn   int
 }
 
+// ConditionalFormatKind 是引擎无关的条件格式类型。
+type ConditionalFormatKind string
+
+const (
+	ConditionalCell       ConditionalFormatKind = "cell"
+	ConditionalAverage    ConditionalFormatKind = "average"
+	ConditionalUnique     ConditionalFormatKind = "unique"
+	ConditionalDuplicate  ConditionalFormatKind = "duplicate"
+	ConditionalTop        ConditionalFormatKind = "top"
+	ConditionalBottom     ConditionalFormatKind = "bottom"
+	ConditionalText       ConditionalFormatKind = "text"
+	ConditionalTimePeriod ConditionalFormatKind = "time_period"
+	ConditionalFormula    ConditionalFormatKind = "formula"
+	ConditionalColorScale ConditionalFormatKind = "color_scale"
+	ConditionalDataBar    ConditionalFormatKind = "data_bar"
+	ConditionalIconSet    ConditionalFormatKind = "icon_set"
+)
+
+// ConditionalValue 是色阶/数据条的端点。Type 取 min/max/num/percent/percentile/formula；
+// Value 是端点数值或公式（不含前导 "="），Color 为 6 位 RRGGBB。
+type ConditionalValue struct {
+	Type  string
+	Value string
+	Color string
+}
+
+// ConditionalFormat 是一条条件格式规则。Operator 使用通用名（如 greaterThan、
+// containsText）；Values 保存规则参数，色阶/数据条用 Min/Mid/Max 描述端点。
+// 无法映射的条件格式由解码或编码插件写进 ConvertReport，不静默丢失。
+type ConditionalFormat struct {
+	ID           string
+	Ranges       []Range
+	StopIfTrue   bool
+	Kind         ConditionalFormatKind
+	Operator     string
+	Values       []string
+	Percent      bool
+	AboveAverage bool
+	Style        *Style
+	Min          *ConditionalValue
+	Mid          *ConditionalValue
+	Max          *ConditionalValue
+	BarColor     string
+	BarOnly      bool
+	BarSolid     bool
+	IconStyle    string
+	IconsOnly    bool
+	ReverseIcons bool
+}
+
 // Freeze 描述冻结窗格。XSplit / YSplit 是冻结的列数 / 行数，
 // StartRow / StartColumn 是可滚动区域左上角的 0 基坐标。
 type Freeze struct {
@@ -195,6 +245,7 @@ type Sheet struct {
 	Rows               map[int]RowMeta
 	Columns            map[int]ColumnMeta
 	Freeze             *Freeze
+	ConditionalFormats []*ConditionalFormat
 	Extensions         map[string]json.RawMessage
 }
 
@@ -292,6 +343,24 @@ func validateSheet(sheet *Sheet) error {
 		if fz.XSplit < 0 || fz.XSplit >= MaxColumns || fz.YSplit < 0 || fz.YSplit >= MaxRows ||
 			fz.StartRow < 0 || fz.StartRow >= MaxRows || fz.StartColumn < 0 || fz.StartColumn >= MaxColumns {
 			return fmt.Errorf("冻结窗格坐标不合法: %+v", *fz)
+		}
+	}
+	for _, cf := range sheet.ConditionalFormats {
+		if cf == nil {
+			return errors.New("存在空条件格式规则")
+		}
+		if len(cf.Ranges) == 0 {
+			return fmt.Errorf("条件格式 %q 缺少区域", cf.ID)
+		}
+		for _, item := range cf.Ranges {
+			if err := validateRange(item); err != nil {
+				return fmt.Errorf("条件格式 %q 区域: %w", cf.ID, err)
+			}
+		}
+		if cf.Style != nil {
+			if err := validateStyle(cf.Style); err != nil {
+				return fmt.Errorf("条件格式 %q 样式: %w", cf.ID, err)
+			}
 		}
 	}
 	return nil

@@ -3,6 +3,7 @@ package convert_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -56,6 +57,43 @@ func TestConvertUniverToXLSX(t *testing.T) {
 	}
 }
 
+func TestConvertUniverConditionalFormattingToXLSX(t *testing.T) {
+	src := []byte(`{
+		"id":"w","name":"W","appVersion":"1.6.2","sheetOrder":["s"],"styles":{},
+		"sheets":{"s":{"id":"s","name":"S","cellData":{"0":{"0":{"v":20,"t":2}}}}},
+		"resources":{"SHEET_CONDITIONAL_FORMATTING_PLUGIN":{"s":[{
+			"cfId":"cf1","stopIfTrue":false,
+			"ranges":[{"startRow":0,"endRow":9,"startColumn":0,"endColumn":0}],
+			"rule":{"type":"highlightCell","subType":"number","operator":"greaterThan","value":10,
+			        "style":{"bg":{"rgb":"#FF0000"},"bl":1}}
+		}]}}
+	}`)
+	result, err := convert.Convert(context.Background(), tabf.FormatUniver, tabf.FormatXLSX, src, tabf.Options{})
+	if err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	file, err := excelize.OpenReader(bytes.NewReader(result.Data))
+	if err != nil {
+		t.Fatalf("打开 XLSX: %v", err)
+	}
+	defer func() { _ = file.Close() }()
+	formats, err := file.GetConditionalFormats("S")
+	if err != nil {
+		t.Fatalf("GetConditionalFormats: %v", err)
+	}
+	found := false
+	for _, options := range formats {
+		for _, option := range options {
+			if option.Value == "10" && (option.Type == "cell" || option.Type == "cellIs") {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("XLSX 中缺少数值条件格式: %+v", formats)
+	}
+}
+
 func TestConvertXLSXToUniver(t *testing.T) {
 	src, err := os.ReadFile("../testdata/snapshot.json")
 	if err != nil {
@@ -77,6 +115,72 @@ func TestConvertXLSXToUniver(t *testing.T) {
 	}
 	if !second.Report.HasCode("XLSX_SHEET_STATE") {
 		t.Fatalf("缺少读侧丢失项，得到 %+v", second.Report.Items)
+	}
+}
+
+func TestConvertXLSXConditionalFormatsToUniver(t *testing.T) {
+	src := []byte(`{
+		"id":"w","name":"W","appVersion":"1.6.2","sheetOrder":["s"],"styles":{},
+		"sheets":{"s":{"id":"s","name":"S","cellData":{}}},
+		"resources":{"SHEET_CONDITIONAL_FORMATTING_PLUGIN":{"s":[
+			{"cfId":"cf1","ranges":[{"startRow":0,"endRow":9,"startColumn":0,"endColumn":0}],
+			 "rule":{"type":"highlightCell","subType":"number","operator":"greaterThan","value":10}},
+			{"cfId":"cf2","ranges":[{"startRow":0,"endRow":9,"startColumn":1,"endColumn":1}],
+			 "rule":{"type":"colorScale","config":[
+			   {"index":0,"color":"#FF0000","value":{"type":"min"}},
+			   {"index":1,"color":"#00FF00","value":{"type":"max"}}
+			 ]}},
+			{"cfId":"cf3","ranges":[{"startRow":0,"endRow":9,"startColumn":2,"endColumn":2}],
+			 "rule":{"type":"iconSet","isShowValue":false,"config":[
+			   {"iconType":"3TrafficLights1","iconId":"3TrafficLights1"}
+			 ]}}
+		]}}
+	}`)
+	first, err := convert.Convert(context.Background(), tabf.FormatUniver, tabf.FormatXLSX, src, tabf.Options{})
+	if err != nil {
+		t.Fatalf("Univer→XLSX: %v", err)
+	}
+	second, err := convert.Convert(context.Background(), tabf.FormatXLSX, tabf.FormatUniver, first.Data, tabf.Options{})
+	if err != nil {
+		t.Fatalf("XLSX→Univer: %v", err)
+	}
+	var decoded struct {
+		Resources map[string]json.RawMessage `json:"resources"`
+	}
+	if err := json.Unmarshal(second.Data, &decoded); err != nil {
+		t.Fatalf("解析 Univer 输出: %v", err)
+	}
+	raw, exists := decoded.Resources["SHEET_CONDITIONAL_FORMATTING_PLUGIN"]
+	if !exists {
+		t.Fatalf("输出缺少条件格式资源: %s", string(second.Data))
+	}
+	var bySheet map[string][]struct {
+		Rule struct {
+			Type string `json:"type"`
+		} `json:"rule"`
+	}
+	if err := json.Unmarshal(raw, &bySheet); err != nil {
+		t.Fatalf("解析条件格式资源: %v", err)
+	}
+	var rules []struct {
+		Rule struct {
+			Type string `json:"type"`
+		} `json:"rule"`
+	}
+	for _, sheetRules := range bySheet {
+		rules = append(rules, sheetRules...)
+	}
+	if len(rules) != 3 {
+		t.Fatalf("条件格式数量 = %d，期望 3: %s", len(rules), string(raw))
+	}
+	types := make(map[string]bool, len(rules))
+	for _, rule := range rules {
+		types[rule.Rule.Type] = true
+	}
+	for _, kind := range []string{"highlightCell", "colorScale", "iconSet"} {
+		if !types[kind] {
+			t.Fatalf("缺少 %s 条件格式: %s", kind, string(raw))
+		}
 	}
 }
 

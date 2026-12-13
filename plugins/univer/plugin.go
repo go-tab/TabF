@@ -23,7 +23,7 @@ func (Plugin) Descriptor() pluginv1.Descriptor {
 		Formats:    []tabf.Format{tabf.FormatUniver},
 		Directions: []tabf.Direction{tabf.DirectionDecode, tabf.DirectionEncode},
 		Capabilities: tabf.Capabilities{
-			tabf.CapValues, tabf.CapLayout, tabf.CapStyle, tabf.CapNumberFormat,
+			tabf.CapValues, tabf.CapLayout, tabf.CapStyle, tabf.CapConditionalFormat, tabf.CapNumberFormat,
 		},
 		ImportPath: pluginImportPath,
 	}

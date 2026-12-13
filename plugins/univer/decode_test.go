@@ -138,6 +138,120 @@ func TestDecodeErrors(t *testing.T) {
 	}
 }
 
+func TestDecodeConditionalFormats(t *testing.T) {
+	snapshot := `{
+		"id":"w","name":"W","appVersion":"1.6.2","locale":"zhCN","sheetOrder":["s"],
+		"styles":{},
+		"sheets":{"s":{"id":"s","name":"S","cellData":{"0":{"0":{"v":1,"t":2}}}}},
+		"resources":{
+			"SHEET_CONDITIONAL_FORMATTING_PLUGIN":{
+				"s":[
+					{"cfId":"cf1","stopIfTrue":true,"ranges":[{"startRow":0,"endRow":9,"startColumn":0,"endColumn":0}],
+					 "rule":{"type":"highlightCell","subType":"number","operator":"greaterThan","value":10,
+					         "style":{"bg":{"rgb":"#FF0000"},"bl":1}}},
+					{"cfId":"cf2","ranges":[{"startRow":0,"endRow":9,"startColumn":1,"endColumn":1}],
+					 "rule":{"type":"colorScale","config":[
+					   {"index":0,"color":"#FF0000","value":{"type":"min"}},
+					   {"index":1,"color":"#00FF00","value":{"type":"max"}}
+					 ]}},
+					{"cfId":"cf3","ranges":[{"startRow":0,"endRow":9,"startColumn":2,"endColumn":2}],
+					 "rule":{"type":"iconSet","isShowValue":true,"config":[]}},
+					{"cfId":"cf4","ranges":[{"startRow":0,"endRow":9,"startColumn":3,"endColumn":3}],
+					 "rule":{"type":"iconSet","isShowValue":false,"config":[
+					   {"iconType":"3TrafficLights1","iconId":"3TrafficLights1","operator":">","value":{"type":"num","value":0}},
+					   {"iconType":"3TrafficLights1","iconId":"3TrafficLights1","operator":">","value":{"type":"num","value":33}}
+					 ]}}
+				]
+			},
+			"OTHER_PLUGIN":{"x":1}
+		}
+	}`
+	wb, report, err := (Plugin{}).Decode(context.Background(), []byte(snapshot), tabf.Options{})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if err := wb.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	formats := wb.Sheets[0].ConditionalFormats
+	if len(formats) != 3 {
+		t.Fatalf("条件格式数量 = %d，期望 3: %+v report=%+v", len(formats), formats, report.Items)
+	}
+	number := formats[0]
+	if number.Kind != tabf.ConditionalCell || number.Operator != "greaterThan" || !number.StopIfTrue {
+		t.Fatalf("数值条件格式 = %+v", number)
+	}
+	if len(number.Values) != 1 || number.Values[0] != "10" {
+		t.Fatalf("数值条件 = %v", number.Values)
+	}
+	if number.Style == nil || number.Style.Background != "FF0000" || !number.Style.Bold {
+		t.Fatalf("条件格式样式 = %+v", number.Style)
+	}
+	scale := formats[1]
+	if scale.Kind != tabf.ConditionalColorScale || scale.Min == nil || scale.Max == nil ||
+		scale.Min.Type != "min" || scale.Max.Color != "00FF00" {
+		t.Fatalf("色阶条件格式 = %+v", scale)
+	}
+	icons := formats[2]
+	if icons.Kind != tabf.ConditionalIconSet || icons.IconStyle != "3TrafficLights1" || !icons.IconsOnly {
+		t.Fatalf("图标集条件格式 = %+v", icons)
+	}
+	for _, code := range []string{"UNIVER_CONDITIONAL_FORMATTING", "UNIVER_RESOURCES"} {
+		if !report.HasCode(code) {
+			t.Errorf("报告缺少 %s，得到 %+v", code, report.Items)
+		}
+	}
+	foundEmptyIconConfig := false
+	for _, item := range report.Items {
+		if strings.Contains(item.Reason, "图标集缺少图标配置") {
+			foundEmptyIconConfig = true
+		}
+	}
+	if !foundEmptyIconConfig {
+		t.Fatalf("空图标集配置应保留丢失报告，得到 %+v", report.Items)
+	}
+}
+
+func TestDecodeColorScaleDowngrade(t *testing.T) {
+	snapshot := `{
+		"id":"w","name":"W","appVersion":"1.6.2","sheetOrder":["s"],"styles":{},
+		"sheets":{"s":{"id":"s","name":"S","cellData":{}}},
+		"resources":{"SHEET_CONDITIONAL_FORMATTING_PLUGIN":{"s":[{
+			"cfId":"cf4","ranges":[{"startRow":0,"endRow":9,"startColumn":0,"endColumn":0}],
+			"rule":{"type":"colorScale","config":[
+				{"index":0,"color":"#FF0000","value":{"type":"min"}},
+				{"index":1,"color":"#FFFF00","value":{"type":"percent","value":25}},
+				{"index":2,"color":"#0000FF","value":{"type":"percent","value":50}},
+				{"index":3,"color":"#FFFFFF","value":{"type":"max"}}
+			]}
+		}]}}
+	}`
+	wb, report, err := (Plugin{}).Decode(context.Background(), []byte(snapshot), tabf.Options{})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	formats := wb.Sheets[0].ConditionalFormats
+	if len(formats) != 1 {
+		t.Fatalf("条件格式数量 = %d，期望 1", len(formats))
+	}
+	scale := formats[0]
+	if scale.Kind != tabf.ConditionalColorScale || scale.Min == nil || scale.Mid == nil || scale.Max == nil {
+		t.Fatalf("色阶端点 = %+v", scale)
+	}
+	if scale.Min.Color != "FF0000" || scale.Mid.Color != "0000FF" || scale.Max.Color != "FFFFFF" {
+		t.Fatalf("4 段色阶降级结果 = %+v", scale)
+	}
+	foundDowngrade := false
+	for _, item := range report.Items {
+		if strings.Contains(item.Reason, "4 段色阶降级为 3 段") {
+			foundDowngrade = true
+		}
+	}
+	if !foundDowngrade {
+		t.Fatalf("多段色阶缺少降级报告，得到 %+v", report.Items)
+	}
+}
+
 func cellAt(sheet *tabf.Sheet, row, column int) *tabf.Cell {
 	for _, cell := range sheet.Cells {
 		if cell.Row == row && cell.Column == column {
