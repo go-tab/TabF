@@ -763,15 +763,35 @@ type conditionalValueSnapshot struct {
 }
 
 // decodeConditionalFormats 读取 Univer 条件格式插件资源。未识别的规则写报告，不静默丢弃。
+// resources 标准形状是 Univer 的数组 [{name, data:"<JSON 字符串>"}]；
+// 同时兼容早期 TabF 输出的 map 形状 {插件名: {sheetId: [规则]}}。
 func decodeConditionalFormats(raw json.RawMessage, resolver *styleResolver, report *tabf.ConvertReport) (map[string][]*tabf.ConditionalFormat, bool) {
 	if !rawPresent(raw) {
 		return nil, false
 	}
+	var entries []struct {
+		Name string `json:"name"`
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &entries); err == nil {
+		if len(entries) == 0 {
+			return nil, false
+		}
+		resources := make(map[string]json.RawMessage, len(entries))
+		for _, entry := range entries {
+			resources[entry.Name] = json.RawMessage(entry.Data)
+		}
+		return decodeConditionalResourceMap(resources, resolver, report)
+	}
 	var resources map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &resources); err != nil {
-		report.Add("UNIVER_CONDITIONAL_FORMATTING", "$.resources", "resources 不是合法 JSON 对象: "+err.Error())
+		report.Add("UNIVER_CONDITIONAL_FORMATTING", "$.resources", "resources 不是合法 JSON 对象或数组: "+err.Error())
 		return nil, false
 	}
+	return decodeConditionalResourceMap(resources, resolver, report)
+}
+
+func decodeConditionalResourceMap(resources map[string]json.RawMessage, resolver *styleResolver, report *tabf.ConvertReport) (map[string][]*tabf.ConditionalFormat, bool) {
 	rulesRaw, exists := resources[univerConditionalFormattingPlugin]
 	if !exists {
 		return nil, true

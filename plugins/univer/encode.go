@@ -396,11 +396,20 @@ func encodeConditionalResources(wb *tabf.Workbook, report *tabf.ConvertReport) (
 	if len(bySheet) == 0 {
 		return nil, nil
 	}
-	data, err := json.Marshal(map[string]any{univerConditionalFormattingPlugin: bySheet})
+	data, err := json.Marshal(bySheet)
 	if err != nil {
 		return nil, fmt.Errorf("序列化 Univer 条件格式: %w", err)
 	}
-	return data, nil
+	// Univer 标准 resources 形状：[{name, data:"<JSON 字符串>"}]，
+	// 引擎的 resource loader 只认数组，map 形状会被忽略导致规则不渲染。
+	payload, err := json.Marshal([]map[string]string{{
+		"name": univerConditionalFormattingPlugin,
+		"data": string(data),
+	}})
+	if err != nil {
+		return nil, fmt.Errorf("序列化 Univer 条件格式资源: %w", err)
+	}
+	return payload, nil
 }
 
 func encodeConditionalRule(sheetID string, ruleIndex int, cf *tabf.ConditionalFormat, path string, report *tabf.ConvertReport) (encodedConditionalRule, bool) {
